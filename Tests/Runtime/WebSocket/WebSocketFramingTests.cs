@@ -18,10 +18,15 @@ namespace TurboHTTP.Tests.WebSocket
             AssertAsync.Run(async () =>
             {
                 using var stream = new MemoryStream();
-                using var writer = new WebSocketFrameWriter(fragmentationThreshold: 1024);
+                using var writer = new WebSocketFrameWriter();
                 using var reader = new WebSocketFrameReader(rejectMaskedServerFrames: false);
 
-                await writer.WriteTextAsync(stream, "hello", CancellationToken.None).ConfigureAwait(false);
+                await writer.WriteFrameAsync(
+                    stream,
+                    WebSocketOpcode.Text,
+                    isFinal: true,
+                    Encoding.UTF8.GetBytes("hello"),
+                    CancellationToken.None).ConfigureAwait(false);
                 stream.Position = 0;
 
                 using var lease = await reader.ReadAsync(stream, fragmentedMessageInProgress: false, CancellationToken.None)
@@ -40,14 +45,19 @@ namespace TurboHTTP.Tests.WebSocket
             AssertAsync.Run(async () =>
             {
                 using var stream = new MemoryStream();
-                using var writer = new WebSocketFrameWriter(fragmentationThreshold: int.MaxValue);
+                using var writer = new WebSocketFrameWriter();
                 using var reader = new WebSocketFrameReader(rejectMaskedServerFrames: false);
 
                 var payload = new byte[70_000];
                 for (int i = 0; i < payload.Length; i++)
                     payload[i] = (byte)(i % 251);
 
-                await writer.WriteBinaryAsync(stream, payload, CancellationToken.None).ConfigureAwait(false);
+                await writer.WriteFrameAsync(
+                    stream,
+                    WebSocketOpcode.Binary,
+                    isFinal: true,
+                    payload,
+                    CancellationToken.None).ConfigureAwait(false);
                 stream.Position = 0;
 
                 using var lease = await reader.ReadAsync(stream, fragmentedMessageInProgress: false, CancellationToken.None)
@@ -65,13 +75,11 @@ namespace TurboHTTP.Tests.WebSocket
         {
             AssertAsync.Run(async () =>
             {
-                using var stream = new MemoryStream();
-                using var writer = new WebSocketFrameWriter(fragmentationThreshold: 4);
                 using var reader = new WebSocketFrameReader(rejectMaskedServerFrames: false);
 
                 byte[] payload = Encoding.UTF8.GetBytes("fragment-me");
-                await writer.WriteBinaryAsync(stream, payload, CancellationToken.None).ConfigureAwait(false);
-                stream.Position = 0;
+                using var stream = await ClientWireCaptureStream.SendBinaryAsync(payload, fragmentationThreshold: 4)
+                    .ConfigureAwait(false);
 
                 var frames = await ReadHeadersAsync(reader, stream, 3).ConfigureAwait(false);
 
@@ -89,18 +97,14 @@ namespace TurboHTTP.Tests.WebSocket
         {
             AssertAsync.Run(async () =>
             {
-                using var stream = new MemoryStream();
-                using var writer = new WebSocketFrameWriter(fragmentationThreshold: 4);
                 using var reader = new WebSocketFrameReader(allowedRsvMask: 0x40, rejectMaskedServerFrames: false);
 
+                // Compressed, so the message carries RSV1; its deflate output still needs at least three frames.
                 byte[] payload = Encoding.UTF8.GetBytes("fragment-me");
-                await writer.WriteMessageAsync(
-                    stream,
-                    WebSocketOpcode.Binary,
+                using var stream = await ClientWireCaptureStream.SendBinaryAsync(
                     payload,
-                    CancellationToken.None,
-                    rsvBits: 0x40).ConfigureAwait(false);
-                stream.Position = 0;
+                    fragmentationThreshold: 4,
+                    new PerMessageDeflateOptions(compressionThreshold: 0)).ConfigureAwait(false);
 
                 var frames = await ReadHeadersAsync(reader, stream, 3).ConfigureAwait(false);
 

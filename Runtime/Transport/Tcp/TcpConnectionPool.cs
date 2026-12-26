@@ -5,7 +5,6 @@ using System.IO;
 using System.Net;
 using System.Net.Sockets;
 using System.Runtime.CompilerServices;
-using System.Runtime.ExceptionServices;
 using System.Threading;
 using System.Threading.Tasks;
 using TurboHTTP.Core;
@@ -1366,34 +1365,22 @@ namespace TurboHTTP.Transport.Tcp
             // DNS resolution with timeout
             var addresses = await ResolveDnsAsync(host, ct).ConfigureAwait(false);
 
-            // Socket connection with address racing (IPv6-safe) under the connect deadline.
-            // An IPv4 literal that has no IPv4 route retries through NAT64-synthesized
-            // addresses (RFC 8305 section 7.1, #167); the pool remembers them for a short time (#818).
-            var socket = await Nat64AddressSynthesizer.ConnectWithLiteralFallbackAsync(
+            // Socket connection with address racing (IPv6-safe) under the connect deadline. The pool
+            // remembers the NAT64 prefixes an IPv4 literal needed for a short time (#818).
+            var socket = await ConnectionDialer.ConnectAsync(
                 host,
                 addresses,
-                candidates => ConnectSocketAsync(candidates, port, ct),
+                port,
+                _connectTimeout,
+                _happyEyeballsOptions,
                 name => ResolveDnsAsync(name, ct),
+                ConnectTimeoutError,
                 ct,
-                Nat64Cache).ConfigureAwait(false);
+                Nat64Cache,
+                SocketConnectHook).ConfigureAwait(false);
 
-            // Build the base stream based on the configured socket I/O mode.
-            // Both stream types own and close the socket when disposed (the hold of
-            // HoldingNetworkStream, or channel ownership). HoldingNetworkStream releases the handle
-            // only once a read pending at disposal ended (#384).
-            Stream stream;
-            switch (_socketIoMode)
-            {
-                case SocketIoMode.Saea:
-                    stream = new SocketChannelStream(new SaeaSocketChannel(socket));
-                    break;
-                case SocketIoMode.PollSelect:
-                    stream = new SocketChannelStream(new PollSelectSocketChannel(socket));
-                    break;
-                default: // NetworkStream
-                    stream = new HoldingNetworkStream(socket);
-                    break;
-            }
+            // The base stream owns and closes the socket when disposed.
+            var stream = ConnectionDialer.CreateBaseStream(socket, _socketIoMode);
             string negotiatedAlpn = null;
             string tlsVersion = null;
             string tlsProviderName = null;
@@ -1452,43 +1439,25 @@ namespace TurboHTTP.Transport.Tcp
         /// in-flight lookup (#855); <paramref name="ct"/> and the timeout end only this dial's wait, never the
         /// shared lookup, and the timeout's delay is cancelled when the lookup completes first.
         /// </summary>
-        internal async Task<IPAddress[]> ResolveDnsAsync(string host, CancellationToken ct)
-        {
-            // Localhost names are loopback without asking the resolver (RFC 6761 section 6.3, #322).
-            if (LocalhostNames.IsLocalhostName(host))
-                return LocalhostNames.GetLoopbackAddresses();
+        internal Task<IPAddress[]> ResolveDnsAsync(string host, CancellationToken ct) =>
+            ConnectionDialer.ResolveAsync(
+                host, _dnsTimeoutMs, GetOrStartDnsLookup, DnsTimeoutError, ct, UnmapTimedOutDnsLookup, DnsTimeoutDelayHook);
 
-            // Dns.GetHostAddressesAsync has no CancellationToken in .NET Standard 2.1.
-            // Wrap with a timeout to prevent 30+ second hangs on mobile networks.
-            var dnsTask = GetOrStartDnsLookup(host);
-            using (var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct))
-            {
-                var delayHook = DnsTimeoutDelayHook;
-                var timeoutTask = delayHook != null
-                    ? delayHook(_dnsTimeoutMs, timeoutCts.Token)
-                    : Task.Delay(_dnsTimeoutMs, timeoutCts.Token);
-                var completed = await Task.WhenAny(dnsTask, timeoutTask).ConfigureAwait(false);
+        // A timed-out lookup is unmapped so the next dial starts a fresh one, which can succeed once
+        // the network recovers. Dials already waiting on it keep their own timeouts, and it is still
+        // observed by its own completion. Abandoned lookups stay bounded at one per host per
+        // DnsTimeoutMs window, whatever the dial count (#855).
+        private void UnmapTimedOutDnsLookup(string host, Task<IPAddress[]> lookup) =>
+            TryRemoveExact(_dnsLookups, host, lookup);
 
-                if (completed != timeoutTask)
-                {
-                    // The lookup won: stop the timer now instead of leaving it to fire (#855).
-                    timeoutCts.Cancel();
-                    return await dnsTask.ConfigureAwait(false);
-                }
+        // Delegate fields: a method group of a static method allocates on every use in C# 9.
+        private static readonly Func<int, Exception> DnsTimeoutError = timeoutMs =>
+            new UHttpException(new UHttpError(UHttpErrorType.Timeout,
+                $"DNS resolution timed out after {timeoutMs}ms"));
 
-                // Check cancellation FIRST: user cancellation is not a DNS timeout, and it leaves the
-                // shared lookup mapped for the other dials.
-                ct.ThrowIfCancellationRequested();
-
-                // A timed-out lookup is unmapped so the next dial starts a fresh one, which can succeed once
-                // the network recovers. Dials already waiting on it keep their own timeouts, and it is still
-                // observed by its own completion. Abandoned lookups stay bounded at one per host per
-                // DnsTimeoutMs window, whatever the dial count (#855).
-                TryRemoveExact(_dnsLookups, host, dnsTask);
-                throw new UHttpException(new UHttpError(UHttpErrorType.Timeout,
-                    $"DNS resolution timed out after {_dnsTimeoutMs}ms"));
-            }
-        }
+        private static readonly Func<TimeSpan, TimeoutException, Exception> ConnectTimeoutError = (connectTimeout, inner) =>
+            new UHttpException(new UHttpError(UHttpErrorType.Timeout,
+                $"TCP connect timed out after {(long)connectTimeout.TotalMilliseconds}ms", inner));
 
         /// <summary>
         /// The in-flight lookup of <paramref name="host"/>, started when there is none (#855). The entry is
@@ -1547,52 +1516,6 @@ namespace TurboHTTP.Transport.Tcp
             else
             {
                 completion.TrySetResult(addresses);
-            }
-        }
-
-        private Task<Socket> ConnectSocketAsync(
-            IPAddress[] addresses, int port, CancellationToken ct)
-        {
-            return ConnectWithDeadlineAsync(addresses, port, _connectTimeout, _happyEyeballsOptions, ct, SocketConnectHook);
-        }
-
-        /// <summary>
-        /// Races <paramref name="addresses"/> under <paramref name="connectTimeout"/>. Deadline expiry
-        /// becomes <c>UHttpException(Timeout)</c> (caller cancellation stays an
-        /// <see cref="OperationCanceledException"/>); an all-failed race rethrows the first failure.
-        /// </summary>
-        internal static async Task<Socket> ConnectWithDeadlineAsync(
-            IPAddress[] addresses,
-            int port,
-            TimeSpan connectTimeout,
-            HappyEyeballsOptions happyEyeballsOptions,
-            CancellationToken ct,
-            Func<IPAddress, int, CancellationToken, Task<Socket>> connector = null)
-        {
-            try
-            {
-                return await HappyEyeballsConnector.ConnectAsync(
-                    addresses,
-                    port,
-                    connectTimeout,
-                    happyEyeballsOptions,
-                    ct,
-                    connector).ConfigureAwait(false);
-            }
-            catch (Exception ex) when (
-                (ex is TimeoutException && !ct.IsCancellationRequested) ||
-                (ex is AggregateException wrapped && wrapped.InnerExceptions.Count > 0))
-            {
-                // One clause: under IL2CPP an exception thrown by an earlier clause of a filtered try is
-                // caught by a later one (#320).
-                if (ex is AggregateException aggregate)
-                {
-                    ExceptionDispatchInfo.Capture(aggregate.InnerExceptions[0]).Throw();
-                    throw;
-                }
-
-                throw new UHttpException(new UHttpError(UHttpErrorType.Timeout,
-                    $"TCP connect timed out after {(long)connectTimeout.TotalMilliseconds}ms", ex));
             }
         }
 

@@ -111,26 +111,12 @@ namespace TurboHTTP.Tests.WebSocket
 
                     byte[] payload = Encoding.UTF8.GetBytes(new string('a', 2048));
 
-                    using var transformed = extension.TransformOutbound(
+                    using var stream = await ClientWireCaptureStream.SendBinaryAsync(
                         payload,
-                        WebSocketOpcode.Binary,
-                        out byte rsvBits);
-                    Assert.IsNotNull(transformed);
-                    Assert.AreEqual(0x40, rsvBits);
-
-                    using var stream = new MemoryStream();
-                    using var writer = new WebSocketFrameWriter(fragmentationThreshold: 16);
+                        fragmentationThreshold: 16,
+                        new PerMessageDeflateOptions(compressionThreshold: 0)).ConfigureAwait(false);
                     using var reader = new WebSocketFrameReader(allowedRsvMask: 0x40, rejectMaskedServerFrames: false);
                     var assembler = new MessageAssembler(maxMessageSize: 1024 * 1024, maxFragmentCount: 512);
-
-                    await writer.WriteMessageAsync(
-                        stream,
-                        WebSocketOpcode.Binary,
-                        transformed.Memory,
-                        CancellationToken.None,
-                        rsvBits).ConfigureAwait(false);
-
-                    stream.Position = 0;
 
                     bool sawFirstFrame = false;
                     int continuationCount = 0;

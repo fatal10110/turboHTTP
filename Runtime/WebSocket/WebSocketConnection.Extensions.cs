@@ -3,88 +3,12 @@ using System;
 using System.Buffers;
 using System.Collections.Generic;
 using System.IO;
-using System.Threading;
-using System.Threading.Tasks;
 using TurboHTTP.Core.Internal;
 
 namespace TurboHTTP.WebSocket
 {
     internal sealed partial class WebSocketConnection
     {
-        /// <summary>Writes and counts one message.</summary>
-        /// <returns>True when a metrics snapshot is due; the caller publishes it once it holds no lock.</returns>
-        private async Task<bool> WriteMessageWithExtensionsAsync(
-            WebSocketOpcode opcode,
-            ReadOnlyMemory<byte> payload,
-            CancellationToken ct)
-        {
-            ReadOnlyMemory<byte> transformedPayload = payload;
-            IMemoryOwner<byte> currentOwner = null;
-            byte rsvBits = 0;
-
-            try
-            {
-                for (int i = 0; i < _activeExtensions.Count; i++)
-                {
-                    var extension = _activeExtensions[i];
-                    if (extension == null)
-                        continue;
-
-                    var transformed = extension.TransformOutbound(transformedPayload, opcode, out byte extensionRsvBits);
-
-                    if ((extensionRsvBits & ~extension.RsvBitMask) != 0)
-                    {
-                        throw new WebSocketException(
-                            WebSocketError.ProtocolViolation,
-                            "Extension attempted to set RSV bits outside its declared mask.");
-                    }
-
-                    if ((rsvBits & extensionRsvBits) != 0)
-                    {
-                        throw new WebSocketException(
-                            WebSocketError.ProtocolViolation,
-                            "Multiple extensions attempted to set overlapping RSV bits.");
-                    }
-
-                    rsvBits |= extensionRsvBits;
-
-                    if (transformed == null)
-                        continue;
-
-                    currentOwner?.Dispose();
-                    currentOwner = transformed;
-                    transformedPayload = transformed.Memory;
-                }
-
-                await WriteMessageFramesAsync(opcode, transformedPayload, rsvBits, ct).ConfigureAwait(false);
-
-                var metrics = _metrics;
-                if (metrics == null)
-                    return false;
-
-                CalculateMessageWireStats(
-                    transformedPayload.Length,
-                    _options.FragmentationThreshold,
-                    out int frameCount,
-                    out int byteCount);
-
-                // One locked call per message (#1156). The MetricsUpdated raise follows in SendMessageAsync, after
-                // the message lock is released (#1118).
-                bool compressed = IsCompressionRsvBitSet(rsvBits);
-                return metrics.RecordMessageSent(
-                    frameCount,
-                    byteCount,
-                    compressed ? payload.Length : 0,
-                    compressed ? transformedPayload.Length : 0,
-                    _options.MetricsUpdateMessageInterval,
-                    _options.MetricsUpdateInterval);
-            }
-            finally
-            {
-                currentOwner?.Dispose();
-            }
-        }
-
         private IMemoryOwner<byte> ApplyInboundExtensions(WebSocketAssembledMessage assembledMessage)
         {
             if (assembledMessage == null)
@@ -315,7 +239,7 @@ namespace TurboHTTP.WebSocket
             return string.Join(", ", values);
         }
 
-        private bool IsCompressionRsvBitSet(byte rsvBits)
+        internal bool IsCompressionRsvBitSet(byte rsvBits)
         {
             const byte rsv1Mask = 0x40;
             if ((rsvBits & rsv1Mask) == 0)

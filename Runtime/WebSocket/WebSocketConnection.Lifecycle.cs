@@ -156,7 +156,7 @@ namespace TurboHTTP.WebSocket
                 AbandonedSocketIo.Track(Volatile.Read(ref _receiveLoopTask));
         }
 
-        private void FinalizeClose(WebSocketCloseStatus status, Exception terminalError)
+        internal void FinalizeClose(WebSocketCloseStatus status, Exception terminalError)
         {
             if (Interlocked.CompareExchange(ref _finalized, 1, 0) != 0)
                 return;
@@ -260,7 +260,7 @@ namespace TurboHTTP.WebSocket
                 RaiseStateChanged(WebSocketState.Closed);
         }
 
-        private bool TryAcquireResources()
+        internal bool TryAcquireResources()
         {
             while (true)
             {
@@ -273,12 +273,12 @@ namespace TurboHTTP.WebSocket
             }
         }
 
-        private void ReleaseResources()
+        internal void ReleaseResources()
         {
             if (Interlocked.Decrement(ref _resourceRefCount) != 0)
                 return;
 
-            SafeDispose(Interlocked.Exchange(ref _frameWriter, null));
+            SafeDispose(_sendPipeline.ReleaseWriter());
             // No send or receive holds a reference any more, so no transform runs: Reset, then Dispose (#1095).
             var extensions = Interlocked.Exchange(
                 ref _activeExtensions,
@@ -289,7 +289,7 @@ namespace TurboHTTP.WebSocket
         }
 
         /// <summary>Number of control frames waiting for the frame lock (test observation, #86).</summary>
-        internal int ControlFramesWaitingForSendLock => Volatile.Read(ref _controlFramesWaiting);
+        internal int ControlFramesWaitingForSendLock => _sendPipeline.ControlFramesWaiting;
 
         private static void SafeDispose(IDisposable disposable)
         {
@@ -356,7 +356,7 @@ namespace TurboHTTP.WebSocket
         /// raises <see cref="MetricsUpdated"/> on its worker (#1480): no handler runs on the calling loop. The
         /// message paths call it only when the collector's count said a snapshot may be due (#1156).
         /// </summary>
-        private void TryPublishMetricsUpdate()
+        internal void TryPublishMetricsUpdate()
         {
             var metrics = _metrics;
             var options = _options;
@@ -402,61 +402,7 @@ namespace TurboHTTP.WebSocket
                 "[TurboHTTP] A WebSocket ConnectionQualityChanged handler threw.");
         }
 
-        private static void CalculateMessageWireStats(
-            int payloadLength,
-            int fragmentationThreshold,
-            out int frameCount,
-            out int totalBytes)
-        {
-            if (payloadLength <= fragmentationThreshold)
-            {
-                frameCount = 1;
-                totalBytes = CalculateFrameWireLength(payloadLength, masked: true);
-                return;
-            }
-
-            int bytes = 0;
-            int count = 0;
-            int remaining = payloadLength;
-            while (remaining > 0)
-            {
-                int fragmentLength = Math.Min(fragmentationThreshold, remaining);
-                bytes = checked(bytes + CalculateFrameWireLength(fragmentLength, masked: true));
-                count++;
-                remaining -= fragmentLength;
-            }
-
-            frameCount = count;
-            totalBytes = bytes;
-        }
-
-        private static int CalculateFrameWireLength(int payloadLength, bool masked)
-        {
-            int headerLength = 2;
-            if (payloadLength > ushort.MaxValue)
-            {
-                headerLength += 8;
-            }
-            else if (payloadLength > 125)
-            {
-                headerLength += 2;
-            }
-
-            if (masked)
-                headerLength += 4;
-
-            return checked(headerLength + payloadLength);
-        }
-
-        private static int GetClosePayloadLength(string reason)
-        {
-            reason = reason ?? string.Empty;
-
-            int reasonBytes = WebSocketConstants.GetTruncatedCloseReasonByteCount(reason, out _);
-            return checked(2 + reasonBytes);
-        }
-
-        private void TouchActivity(bool applicationMessage)
+        internal void TouchActivity(bool applicationMessage)
         {
             long nowStopwatch = System.Diagnostics.Stopwatch.GetTimestamp();
             long nowUtcTicks = DateTimeOffset.UtcNow.UtcTicks;
@@ -540,7 +486,7 @@ namespace TurboHTTP.WebSocket
             return false;
         }
 
-        private void ThrowIfDisposed()
+        internal void ThrowIfDisposed()
         {
             if (Volatile.Read(ref _disposed) != 0)
                 throw new ObjectDisposedException(nameof(WebSocketConnection));
