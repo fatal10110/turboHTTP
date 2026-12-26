@@ -58,17 +58,17 @@ namespace TurboHTTP.Transport.Http2
         private void AddActiveStreamLocked(int streamId, Http2Stream stream)
         {
             Interlocked.Increment(ref _openStreamCount);
-            _activeStreams[streamId] = stream;
+            _activeStreams.Add(streamId, stream);
         }
 
         /// <summary>
         /// Removes whatever stream is registered under <paramref name="streamId"/> and uncounts it. True for the
         /// one caller that removed it, which then calls <see cref="OnActiveStreamRemoved"/> or, when it stops the
-        /// connection, handles the waiters and the drain itself.
+        /// connection, handles the waiters and the drain itself. The lease is as in <see cref="Http2ActiveStreams.TryTake"/>.
         /// </summary>
-        private bool TryTakeActiveStream(int streamId, out Http2Stream stream)
+        private bool TryTakeActiveStream(int streamId, out Http2StreamLease lease)
         {
-            if (!_activeStreams.TryRemove(streamId, out stream))
+            if (!_activeStreams.TryTake(streamId, out lease))
                 return false;
 
             UncountActiveStream();
@@ -143,14 +143,14 @@ namespace TurboHTTP.Transport.Http2
         /// in one step under _streamCreateLock, so the freed slot never admits a request (#1887): waiters are
         /// refused as not sent, and so is an admitted request that has no stream yet (DispatchAsync checks
         /// under the same lock). False, with nothing marked, when another path removed the stream first. The
-        /// caller fails the stream, then calls <see cref="TryCompleteDrain"/>; <see cref="OnActiveStreamRemoved"/>
-        /// is not used because it would start the close before that.
+        /// caller fails the stream (<see cref="FailTakenStream"/>), then calls <see cref="TryCompleteDrain"/>;
+        /// <see cref="OnActiveStreamRemoved"/> is not used because it would start the close before that.
         /// </summary>
-        internal bool TryRemoveHttp11RequiredStream(int streamId, out Http2Stream stream)
+        internal bool TryRemoveHttp11RequiredStream(int streamId, out Http2StreamLease lease)
         {
             lock (_streamCreateLock)
             {
-                if (!TryTakeActiveStream(streamId, out stream))
+                if (!TryTakeActiveStream(streamId, out lease))
                     return false;
 
                 MarkHttp11RequiredLocked();

@@ -1,5 +1,7 @@
 using System;
 using System.IO;
+using System.Threading;
+using System.Threading.Tasks;
 using NUnit.Framework;
 using TurboHTTP.Core;
 using TurboHTTP.Core.Internal;
@@ -49,6 +51,10 @@ namespace TurboHTTP.Tests.Transport.Http2.Helpers
             Assert.AreEqual(
                 Http2ResponseBodyEnqueueResult.Accepted,
                 Source.TryEnqueueData(payload, 0, payload.Length, flowControlledLength: 0));
+
+        /// <summary>The step of a read that waits for the next chunk (#722).</summary>
+        internal ValueTask<SingleReaderChannel<Http2ResponseBodyChunk>.ReadResult> ReadNextChunkAsync() =>
+            _stream.Body.ReadNextChunkAsync(CancellationToken.None);
 
         /// <summary>Queues DATA payloads too large to coalesce: one queue slot each.</summary>
         internal void EnqueueChunks(int count)

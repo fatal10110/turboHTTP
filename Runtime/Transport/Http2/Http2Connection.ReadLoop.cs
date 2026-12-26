@@ -220,7 +220,7 @@ namespace TurboHTTP.Transport.Http2
                 throw new Http2ProtocolException(Http2ErrorCode.FlowControlError,
                     "DATA exceeds connection receive window");
 
-            if (!TryAcquireActiveStream(frame.StreamId, out var stream))
+            if (!_activeStreams.TryLease(frame.StreamId, out var lease))
             {
                 // RFC 9113 Section 5.1: the peer closed this stream with END_STREAM, so it cannot have
                 // DATA in flight on it (our own reset does not excuse that).
@@ -239,6 +239,7 @@ namespace TurboHTTP.Transport.Http2
 
             // The lease keeps the stream from being returned to the pool (and re-rented by another
             // request) while this frame mutates it.
+            var stream = lease.Stream;
             try
             {
                 // RFC 9113 Section 5.1: DATA after the peer's END_STREAM (half-closed remote while the request
@@ -384,21 +385,8 @@ namespace TurboHTTP.Transport.Http2
             }
             finally
             {
-                stream.ReleaseLease();
+                lease.Dispose();
             }
-        }
-
-        /// <summary>
-        /// Looks up an active stream and takes a lease on it (see <see cref="Http2Stream.TryAcquireLease"/>).
-        /// The caller releases it with <see cref="Http2Stream.ReleaseLease"/>.
-        /// </summary>
-        private bool TryAcquireActiveStream(int streamId, out Http2Stream stream)
-        {
-            if (_activeStreams.TryGetValue(streamId, out stream) && stream.TryAcquireLease(streamId, this))
-                return true;
-
-            stream = null;
-            return false;
         }
 
         /// <summary>How <see cref="RejectDataAndResetStream"/> accounts the rejected frame's length.</summary>
@@ -664,7 +652,8 @@ namespace TurboHTTP.Transport.Http2
                 throw OverLimitHeaderBlock(streamId, isPushPromise, Http2ErrorCode.CompressionError, ex.Message);
             }
 
-            if (isPushPromise || !TryAcquireActiveStream(streamId, out var stream))
+            Http2StreamLease lease = default;
+            if (isPushPromise || !_activeStreams.TryLease(streamId, out lease))
             {
                 _decodedHeaderScratch.Clear();
 
@@ -677,6 +666,7 @@ namespace TurboHTTP.Transport.Http2
                 return;
             }
 
+            var stream = lease.Stream;
             try
             {
                 // RFC 9113 Section 5.1: a field block after the peer's END_STREAM (half-closed remote while
@@ -699,7 +689,7 @@ namespace TurboHTTP.Transport.Http2
             }
             finally
             {
-                stream.ReleaseLease();
+                lease.Dispose();
             }
         }
 
@@ -1228,14 +1218,14 @@ namespace TurboHTTP.Transport.Http2
                     else if (initialWindowDelta > 0)
                         Volatile.Write(ref _initialWindowHoldback, newInitialWindowSize - _sendInitialWindowSize);
 
-                    foreach (var kvp in _activeStreams)
+                    foreach (int streamId in _activeStreams)
                     {
-                        var stream = kvp.Value;
-                        if (!stream.TryAcquireLease(kvp.Key, this))
+                        if (!_activeStreams.TryLease(streamId, out var lease))
                             continue;
 
-                        try
+                        using (lease)
                         {
+                            var stream = lease.Stream;
                             // A decrease may leave a window negative; senders wait until it is positive
                             // again. Only an overflow past 2^31-1 is a connection FLOW_CONTROL_ERROR.
                             long newWindow = (long)stream.SendWindowSize + initialWindowDelta;
@@ -1243,10 +1233,6 @@ namespace TurboHTTP.Transport.Http2
                                 throw new Http2ProtocolException(Http2ErrorCode.FlowControlError,
                                     "INITIAL_WINDOW_SIZE change causes stream window overflow");
                             stream.AdjustSendWindowSize(initialWindowDelta);
-                        }
-                        finally
-                        {
-                            stream.ReleaseLease();
                         }
                     }
                 }
@@ -1413,36 +1399,47 @@ namespace TurboHTTP.Transport.Http2
 
             // Streams above lastStreamId were not processed (Section 8.7): the transport replays them on
             // another connection for any method. Streams at or below it keep running (drain).
-            List<(int StreamId, Http2Stream Stream, Http2RetryableRequestException Refusal)> unprocessed = null;
-            foreach (var kvp in _activeStreams)
+            List<(Http2StreamLease Lease, Http2RetryableRequestException Refusal)> unprocessed = null;
+            try
             {
-                if (kvp.Key <= lastStreamId)
-                    continue;
-
-                var refusal = new Http2RetryableRequestException(
-                    new UHttpError(
-                        UHttpErrorType.NetworkError,
-                        $"Server sent GOAWAY (error={(Http2ErrorCode)errorCode}), stream {kvp.Key} was not processed"),
-                    requestNotProcessed: true,
-                    http11Required: _http11Required);
-                RecordPeerRefusalUnderLease(kvp.Key, kvp.Value, refusal);
-                if (TryTakeActiveStream(kvp.Key, out var stream))
+                foreach (int streamId in _activeStreams)
                 {
-                    unprocessed ??= new List<(int, Http2Stream, Http2RetryableRequestException)>();
-                    unprocessed.Add((kvp.Key, stream, refusal));
+                    if (streamId <= lastStreamId)
+                        continue;
+
+                    var refusal = new Http2RetryableRequestException(
+                        new UHttpError(
+                            UHttpErrorType.NetworkError,
+                            $"Server sent GOAWAY (error={(Http2ErrorCode)errorCode}), stream {streamId} was not processed"),
+                        requestNotProcessed: true,
+                        http11Required: _http11Required);
+                    RecordPeerRefusal(streamId, refusal);
+                    if (TryTakeActiveStream(streamId, out var lease))
+                    {
+                        unprocessed ??= new List<(Http2StreamLease, Http2RetryableRequestException)>();
+                        unprocessed.Add((lease, refusal));
+                    }
+                }
+
+                // Nothing left to drain: close now, before the unprocessed streams' requests observe their
+                // failure, so a replay never finds this connection still published as alive. An upload that sees
+                // the closed connection first finds the recorded refusal.
+                TryCompleteDrain(inline: true);
+
+                if (unprocessed == null)
+                    return;
+
+                foreach (var (lease, refusal) in unprocessed)
+                    lease.Stream?.Fail(refusal);
+            }
+            finally
+            {
+                if (unprocessed != null)
+                {
+                    foreach (var (lease, _) in unprocessed)
+                        lease.Dispose();
                 }
             }
-
-            // Nothing left to drain: close now, before the unprocessed streams' requests observe their
-            // failure, so a replay never finds this connection still published as alive. An upload that sees
-            // the closed connection first finds the recorded refusal.
-            TryCompleteDrain(inline: true);
-
-            if (unprocessed == null)
-                return;
-
-            foreach (var (streamId, stream, refusal) in unprocessed)
-                FailStreamUnderLease(streamId, stream, refusal);
         }
 
         private void HandleWindowUpdateFrame(Http2Frame frame)
@@ -1466,7 +1463,7 @@ namespace TurboHTTP.Transport.Http2
 
                 if (TryRemoveActiveStream(frame.StreamId, out var erroredStream))
                 {
-                    FailStreamUnderLease(frame.StreamId, erroredStream, new Http2ProtocolException(
+                    FailTakenStream(erroredStream, new Http2ProtocolException(
                         Http2ErrorCode.ProtocolError,
                         $"Invalid WINDOW_UPDATE increment=0 on stream {frame.StreamId}"));
                 }
@@ -1487,11 +1484,12 @@ namespace TurboHTTP.Transport.Http2
             }
             else
             {
-                if (TryAcquireActiveStream(frame.StreamId, out var stream))
+                if (_activeStreams.TryLease(frame.StreamId, out var lease))
                 {
                     bool overflow;
-                    try
+                    using (lease)
                     {
+                        var stream = lease.Stream;
                         overflow = (long)stream.SendWindowSize + increment > Http2Constants.MaxWindowSize;
                         if (overflow)
                         {
@@ -1507,10 +1505,6 @@ namespace TurboHTTP.Transport.Http2
                         {
                             stream.AdjustSendWindowSize(increment);
                         }
-                    }
-                    finally
-                    {
-                        stream.ReleaseLease();
                     }
 
                     if (overflow)
@@ -1545,7 +1539,7 @@ namespace TurboHTTP.Transport.Http2
             if (!TryRemoveActiveStream(frame.StreamId, out var erroredStream))
                 return;
 
-            FailStreamUnderLease(frame.StreamId, erroredStream, new Http2ProtocolException(
+            FailTakenStream(erroredStream, new Http2ProtocolException(
                 Http2ErrorCode.FrameSizeError,
                 $"PRIORITY frame payload must be 5 bytes on stream {frame.StreamId}"));
             TrackRecentlyResetStream(frame.StreamId);
@@ -1565,7 +1559,7 @@ namespace TurboHTTP.Transport.Http2
             uint errorCode = ((uint)frame.Payload[0] << 24) | ((uint)frame.Payload[1] << 16) |
                              ((uint)frame.Payload[2] << 8) | frame.Payload[3];
 
-            if (!_activeStreams.TryGetValue(frame.StreamId, out var stream))
+            if (!_activeStreams.Contains(frame.StreamId))
                 return;
 
             // After a complete response, RST_STREAM(NO_ERROR) only stops the upload: the response
@@ -1584,17 +1578,18 @@ namespace TurboHTTP.Transport.Http2
             if (refused || http11Required)
             {
                 refusal = new Http2RetryableRequestException(error, requestNotProcessed: refused, http11Required);
-                RecordPeerRefusalUnderLease(frame.StreamId, stream, refusal);
+                RecordPeerRefusal(frame.StreamId, refusal);
             }
 
             // Another path (a cancellation, a finished upload) may have ended the stream meanwhile.
+            Http2StreamLease lease;
             bool removed = http11Required
-                ? TryRemoveHttp11RequiredStream(frame.StreamId, out stream)
-                : TryRemoveActiveStream(frame.StreamId, out stream);
+                ? TryRemoveHttp11RequiredStream(frame.StreamId, out lease)
+                : TryRemoveActiveStream(frame.StreamId, out lease);
             if (!removed)
                 return;
 
-            FailStreamUnderLease(frame.StreamId, stream, refusal ?? new UHttpException(error));
+            FailTakenStream(lease, refusal ?? new UHttpException(error));
 
             // TryRemoveHttp11RequiredStream leaves the close of an idle connection to this point.
             if (http11Required)

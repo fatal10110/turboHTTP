@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Concurrent;
 using System.IO;
-using System.Reflection;
 using System.Threading;
 using NUnit.Framework;
 using TurboHTTP.Core;
@@ -56,9 +55,7 @@ namespace TurboHTTP.Tests.Performance
                 _connection);
 
             // Active, as a stream that still receives DATA: its reads return flow-control credit (#725).
-            var field = typeof(Http2Connection).GetField("_activeStreams", BindingFlags.Instance | BindingFlags.NonPublic) ??
-                throw new InvalidOperationException("Http2Connection._activeStreams was not found.");
-            _activeStreams = (ConcurrentDictionary<int, Http2Stream>)field.GetValue(_connection);
+            _activeStreams = Http2ActiveStreamTable.Of(_connection);
             _activeStreams[StreamId] = _stream;
 
             // No declared length with trailers: such a response is typically framed by END_STREAM alone.

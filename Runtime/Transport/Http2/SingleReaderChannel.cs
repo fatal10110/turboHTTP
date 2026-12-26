@@ -9,7 +9,8 @@ namespace TurboHTTP.Transport.Http2
     /// <summary>
     /// Queue between one or more writers and one reader. A completed channel still delivers what is queued;
     /// after that a read ends with the completion error, or without one with a <see cref="ReadResult"/>
-    /// that holds no item. The end of the channel is not an exception (#722).
+    /// that holds no item. The end of the channel is not an exception (#722). The owner may use a channel again
+    /// after <see cref="Reset"/> (#732).
     /// </summary>
     internal sealed class SingleReaderChannel<T>
     {
@@ -51,7 +52,7 @@ namespace TurboHTTP.Transport.Http2
         private readonly object _gate = new object();
         private readonly PendingReadSource _pendingRead = new PendingReadSource();
         private readonly int _capacity;
-        private readonly ArrayPool<T> _segmentPool;
+        private ArrayPool<T> _segmentPool;
 
         private CancellationTokenRegistration _pendingCancellation;
         private CancellationToken _pendingCancellationToken;
@@ -76,6 +77,37 @@ namespace TurboHTTP.Transport.Http2
         }
 
         public int Capacity => _capacity;
+
+        /// <summary>
+        /// Opens the channel again for a new writer and reader, empty and without a reference to an item, error or
+        /// token of the last use; its segment arrays go back to their pool. Only for a channel no one uses: a
+        /// waiting reader is an error, and the owner makes sure that no call is still running.
+        /// </summary>
+        /// <param name="segmentPool">Pool of the segment arrays from now on; <see cref="ArrayPool{T}.Shared"/> when null.</param>
+        public void Reset(ArrayPool<T> segmentPool = null)
+        {
+            lock (_gate)
+            {
+                if (_readPending)
+                    throw new InvalidOperationException("A channel with a pending reader cannot be reset.");
+
+                while (_headSegment != null)
+                {
+                    var segment = _headSegment;
+                    _headSegment = segment.Next;
+                    ReturnSegment(segment);
+                }
+
+                _tailSegment = null;
+                _segmentPool = segmentPool ?? ArrayPool<T>.Shared;
+                _pendingRead.Reset();
+                _pendingCancellation = default;
+                _pendingCancellationToken = default;
+                _error = null;
+                _count = 0;
+                _completed = false;
+            }
+        }
 
         public int Count
         {
