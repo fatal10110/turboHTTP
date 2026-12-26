@@ -98,9 +98,11 @@ namespace TurboHTTP.Core.Internal
             if (records == null)
                 return;
 
-            // Without file names: they cost much more, and a player has none.
+            // No frames are skipped: optimized code may inline this method or Rent into its caller, and a fixed count
+            // then drops the rent site itself. The ByteArrayPool lines at the top are the price. No file names: they
+            // cost much more, and a player has none.
             records[array] = new RentRecord(
-                rentNumber, array.Length, Environment.CurrentManagedThreadId, new StackTrace(2, false), RentScope);
+                rentNumber, array.Length, Environment.CurrentManagedThreadId, new StackTrace(false), RentScope);
         }
 
         static partial void OnReleased(byte[] array) =>
