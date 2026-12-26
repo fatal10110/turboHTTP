@@ -35,6 +35,9 @@ namespace TurboHTTP.Tests.Transport.Http2.Helpers
         /// <summary>Async reads of <see cref="ClientStream"/> waiting for data (e.g. a parked HTTP/2 read loop).</summary>
         public int PendingClientReads => _serverToClient.PendingReads;
 
+        /// <summary>What <see cref="ClientStream"/> reads from. The connection's stream keeps it reachable.</summary>
+        internal BlockingStream ClientReads => _serverToClient;
+
         /// <summary>Async reads of <see cref="ServerStream"/> waiting for data.</summary>
         public int PendingServerReads => _clientToServer.PendingReads;
 
@@ -133,6 +136,17 @@ namespace TurboHTTP.Tests.Transport.Http2.Helpers
         }
 
         public int PendingReads => Volatile.Read(ref _pendingReads);
+
+        /// <summary>
+        /// For the message of a failed leak check (#1719). A read still waiting after the end was written: with 0
+        /// entries free the end marker was given to that read, with 1 the token had already taken the read out of
+        /// the semaphore's queue. Either way the wait was ended and only its continuation is missing.
+        /// </summary>
+        internal string Describe()
+        {
+            lock (_gate)
+                return $"reads waiting={PendingReads}, entries free={_available.CurrentCount}, end written={_completed}";
+        }
 
         public Task WhenNoPendingReadAsync()
         {

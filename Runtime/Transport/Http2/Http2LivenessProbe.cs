@@ -142,6 +142,13 @@ namespace TurboHTTP.Transport.Http2
             }
         }
 
+#if UNITY_INCLUDE_TESTS
+        /// <summary>Test builds only (#1719): what a PING cycle that does not end waits for.</summary>
+        internal string DescribeForTest() =>
+            $"PING cycle {Volatile.Read(ref _activeProbe)?.Status.ToString() ?? "none"}, "
+            + $"PING ACK {Volatile.Read(ref _pingAckSignal)?.Task.Status.ToString() ?? "none"}";
+#endif
+
         /// <summary>
         /// The PING probe in flight, or a new one. The probe runs under the connection token, not a
         /// caller's, because several callers may share it; it always completes its task (result,

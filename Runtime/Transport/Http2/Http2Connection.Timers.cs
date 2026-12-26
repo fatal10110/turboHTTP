@@ -48,7 +48,10 @@ namespace TurboHTTP.Transport.Http2
 
             // PING liveness while streams are open (RFC 9113 Section 6.7); TimeSpan.Zero disables it.
             if (_keepAliveTask == null && _pingInterval > TimeSpan.Zero && !_cts.IsCancellationRequested)
+            {
+                TraceKeepAlive("is queued to the thread pool");
                 _keepAliveTask = Task.Run(KeepAliveLoopAsync, CancellationToken.None);
+            }
         }
 
         /// <summary>
@@ -64,7 +67,10 @@ namespace TurboHTTP.Transport.Http2
         private void StartMaintenanceLocked()
         {
             if (_maintenanceTask == null && !_cts.IsCancellationRequested)
+            {
+                TraceMaintenance("is queued to the thread pool");
                 _maintenanceTask = Task.Run(MaintenanceLoopAsync, CancellationToken.None);
+            }
         }
 
         /// <summary>
