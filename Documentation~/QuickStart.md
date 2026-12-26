@@ -275,7 +275,7 @@ A buffered response keeps the whole body in memory. For large bodies read the st
 *   **Modules deeply explained:**
     *   [Core](Modules/Core.md), [Transport, TLS & proxies](Modules/Transport.md), [WebSockets](Modules/WebSocket.md)
     *   [Unity Integration](Modules/Unity.md), [UniTask Support](Modules/UniTask.md)
-    *   [Auth](Modules/Auth.md), [Interceptors](Modules/Interceptors.md), [Writing an interceptor](Modules/WritingInterceptors.md), [Testing](Modules/Testing.md)
+    *   [Auth](Modules/Auth.md), [Interceptors](Modules/Interceptors.md), [Writing an interceptor](Modules/WritingInterceptors.md), [Parallel requests](Modules/Parallel.md), [Testing](Modules/Testing.md)
 *   [**Samples**](../Samples~): Basic usage, JSON API, file download, authentication, advanced features (retry, cache, concurrency) and a custom interceptor.
 *   [**Platform Notes**](PlatformNotes.md): iOS, Android, IL2CPP.
 *   [**Troubleshooting**](Troubleshooting.md): If you run into issues.

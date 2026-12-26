@@ -21,7 +21,7 @@ var client = new UHttpClient(options);
 | Auth (`TurboHTTP.Auth`) | `AuthInterceptor` |
 | Cache (`TurboHTTP.Cache`) | `CacheInterceptor` |
 | Retry (`TurboHTTP.Retry`) | `RetryInterceptor` |
-| RateLimit (`TurboHTTP.RateLimit`) | `ConcurrencyInterceptor` |
+| RateLimit (`TurboHTTP.RateLimit`) | `ConcurrencyInterceptor`, `RateLimitInterceptor` |
 | Unity (`TurboHTTP.Unity`) | `AdaptiveInterceptor`, `BackgroundNetworkingInterceptor` (added by `options.UseAdaptiveNetworking(...)` / `options.UseBackgroundNetworking(...)`) |
 
 ## Interceptor lifetime
@@ -61,7 +61,8 @@ Canonical order of the first-party interceptors, outermost first:
 | 5 | `CacheInterceptor` (Cache) | Must see `Authorization` (RFC 9111 section 3.5). |
 | 6 | `RetryInterceptor` (Retry) | Retries only real network attempts, not cache hits. |
 | 7 | `DecompressionInterceptor` (`TurboHTTP.Middleware`) | Decodes each attempt's body. |
-| 8 | `ConcurrencyInterceptor` (RateLimit) | Holds a permit only while a request is on the wire. |
+| 8 | `RateLimitInterceptor` (RateLimit) | Every attempt spends a token, and a request that waits for one holds no concurrency permit. The client does not check this position. |
+| 9 | `ConcurrencyInterceptor` (RateLimit) | Holds a permit only while a request is on the wire. |
 
 `UHttpClient` rejects four orders when it is constructed (`ArgumentException`), and when a plugin
 registers interceptors (`PluginException`):
@@ -192,7 +193,7 @@ options.Interceptors.Add(new RetryInterceptor(new RetryPolicy
 
 *Request-level timeouts apply to each attempt independently, not as a total budget.*
 
-**`Retry-After`:** a retryable 5xx response with a `Retry-After` header (delta-seconds, or an HTTP-date in IMF-fixdate, RFC 850 or asctime form; other date formats such as ISO 8601 are ignored) raises the next delay to the server's value, but never above `MaxDelay`. When `Retry-After` is greater than `MaxDelay` (including a value past `int.MaxValue` seconds), the interceptor does not wait and does not retry: it returns that response (status, headers including `Retry-After`, and body) to the caller immediately and records a `RetryAfterExceedsMaxDelay` timeline event. A hostile or misconfigured server therefore cannot park a call for longer than `MaxDelay` per retry; raise `MaxDelay` if you want to honor longer server-requested pauses automatically.
+**`Retry-After`:** a response with a status in `RetryableStatusCodes` and a `Retry-After` header (delta-seconds, or an HTTP-date in IMF-fixdate, RFC 850 or asctime form; other date formats such as ISO 8601 are ignored) raises the next delay to the server's value, but never above `MaxDelay`. When `Retry-After` is greater than `MaxDelay` (including a value past `int.MaxValue` seconds), the interceptor does not wait and does not retry: it returns that response (status, headers including `Retry-After`, and body) to the caller immediately and records a `RetryAfterExceedsMaxDelay` timeline event. A hostile or misconfigured server therefore cannot park a call for longer than `MaxDelay` per retry; raise `MaxDelay` if you want to honor longer server-requested pauses automatically.
 
 An HTTP-date `Retry-After` is measured against the `Date` header of the same response, so a skewed local clock does not change the wait (RFC 9110 section 10.2.3). The local clock is used only when the response has no valid `Date`.
 
@@ -351,9 +352,45 @@ The two static hooks below apply to the shared store only; the note on capture b
 *   `MonitorInterceptor.HeaderValueTransform`: runs after `RedactionPolicy` and receives the already redacted value, so it can mask further but never reveal a masked value.
 *   Bodies in capture count against `MaxTotalCaptureBytes` while they are still being captured, not only once they are in the history, and a streamed body that looks binary buffers only `BinaryPreviewBytes`. A body counts as binary by its media type: `image/`, `video/`, `audio/` and `font/` types, and `application/octet-stream`, `x-protobuf`, `vnd.unity`, `pdf`, `zip`, `gzip` and `wasm`; a structured suffix such as `+json` stays text. Without a deciding media type a NUL byte in the first 512 bytes marks it binary.
 
+## RateLimitInterceptor
+
+Limits how many requests are sent per time window. By default each host has its own token bucket: it holds up to `maxRequests` tokens, starts full and gets one back every `timeWindow / maxRequests`. A host that was idle can therefore take a burst of `maxRequests` requests and then the steady rate, so one window can carry close to twice the limit; for a server that counts fixed windows strictly, configure half of its limit.
+
+<!-- snippet: with UHttpClientOptions options = new UHttpClientOptions(); -->
+```csharp
+using TurboHTTP.RateLimit;
+
+options.WithRateLimit(maxRequests: 60, timeWindow: TimeSpan.FromMinutes(1));
+```
+
+Call `WithRateLimit` after adding your other interceptors, `RetryInterceptor` in particular: it inserts the limiter before the first concurrency interceptor, or at the end of the list. Behind `RedirectInterceptor` every hop spends a token, and behind `CacheInterceptor` a cache hit spends none. Clients that share a `RateLimitInterceptor` instance share its buckets.
+
+A request that finds no token is not sent and fails with a `RateLimitExceededException` (`UHttpErrorType.LimitExceeded`, which `RetryInterceptor` does not retry). Its `RetryAfter` says when a token is expected, and is null for a policy with `maxRequests: 0`, which admits nothing. To wait instead, and to give routes their own buckets, pass a `RateLimitPolicy`:
+
+<!-- snippet: with UHttpClientOptions options = new UHttpClientOptions(); -->
+```csharp
+using TurboHTTP.RateLimit;
+
+options.WithRateLimit(new RateLimitPolicy(
+    maxRequests: 10,
+    timeWindow: TimeSpan.FromSeconds(1),
+    behaviorWhenLimited: RateLimitBehavior.Wait,
+    maxWaitTime: TimeSpan.FromSeconds(5),
+    keySelector: request => request.Uri.AbsolutePath.StartsWith("/search", StringComparison.Ordinal) ? "search" : "other"));
+```
+
+*   **Defaults** of `RateLimitPolicy`: 60 requests per minute and host, `RateLimitBehavior.Reject`, a `maxWaitTime` of 30 seconds and a `maxRetryAfterPause` of one minute.
+*   **Waiting:** a request waits at most `maxWaitTime` and at most its own `Timeout`, and one whose token would come later is refused at once. The request `Timeout` itself starts after the wait, in the transport.
+*   **Buckets:** `perHost: false` shares them across hosts. `keySelector` gives each route its own bucket; a selector that returns null exempts the request. It runs for every attempt on the sending thread, so keep it quick and thread-safe, and return a small set of values: when 1024 buckets are in use at once, further keys share one bucket.
+*   **Exemption:** `request.WithMetadata(RateLimitInterceptor.ExemptMetadataKey, true)` sends a request without a token, and a 429 to it pauses nothing.
+
+**429 responses.** A 429 with `Retry-After` pauses the bucket of the request, at most `maxRetryAfterPause` (`TimeSpan.Zero` ignores the header), and reaches the caller unchanged. `RetryInterceptor` retries a 429 only when `RetryPolicy.RetryableStatusCodes` lists it and `Retry-After` is not above `RetryPolicy.MaxDelay`. The retry needs a token like every attempt. It goes out when its retry delay is over (never before `Retry-After`) if the bucket has a token then; otherwise it is refused, or with `RateLimitBehavior.Wait` waits for one as above. When the 429 of another request has extended the pause meanwhile, the retry waits for that too, also with `RateLimitBehavior.Reject`, at most `maxRetryAfterPause` and the request's `Timeout`. Apart from that, `Reject` waits only for a pause that ends within 50 ms and leaves a token free.
+
+The limiter has not yet been run on IL2CPP players, and its behavior across a device sleep is not recorded (#1950).
+
 ## ConcurrencyInterceptor
 
-Limits how many requests are on the wire at once, queueing the rest until a permit frees up. It is a concurrency limiter, not a requests-per-minute rate limiter. A request first waits for a permit of its host, then for one of the global limit, so requests queued behind a busy host do not hold global permits and requests to other hosts still go out.
+Limits how many requests are on the wire at once, queueing the rest until a permit frees up. It is a concurrency limiter, not a requests-per-minute rate limiter (that is [`RateLimitInterceptor`](#ratelimitinterceptor)). A request first waits for a permit of its host, then for one of the global limit, so requests queued behind a busy host do not hold global permits and requests to other hosts still go out.
 
 <!-- snippet: with UHttpClientOptions options = new UHttpClientOptions(); -->
 ```csharp
