@@ -366,7 +366,7 @@ namespace TurboHTTP.WebSocket
                     throw _connection.CreateClosedException();
                 resourcesHeld = true;
 
-                var stream = _connection.SendStream;
+                var stream = _connection.TransportStream;
                 var writer = Volatile.Read(ref _frameWriter);
                 if (stream == null || writer == null)
                 {

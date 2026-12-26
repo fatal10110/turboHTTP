@@ -29,13 +29,17 @@ namespace TurboHTTP.WebSocket
         // Owns the send locks, the frame writer, fragmentation and the sent-frame counts.
         private readonly WebSocketSendPipeline _sendPipeline;
 
-        private readonly TaskCompletionSource<WebSocketCloseStatus> _remoteCloseTcs =
-            new TaskCompletionSource<WebSocketCloseStatus>(TaskCreationOptions.RunContinuationsAsynchronously);
+        // Owns the closing handshake, the close status and the one finalization.
+        private readonly WebSocketCloseCoordinator _close;
 
+        // Owns the keep-alive and idle timers and the timestamps they read.
+        private readonly WebSocketKeepAliveMonitor _keepAlive;
+
+        // Interlocked owned: every change is a compare-exchange along AllowedTransitions.
         private int _state;
+
+        // Interlocked owned: 0 -> 1 once, by Dispose or DisposeAsync.
         private int _disposed;
-        private int _closeFrameSent;
-        private int _finalized;
 
         // #84: the frame writer, the extensions and the message assembler are used by the send pipeline and
         // the receive loop while FinalizeClose can run on any thread (Abort, pong timeout, a failed send).
@@ -43,82 +47,49 @@ namespace TurboHTTP.WebSocket
         // the last release disposes them (TryAcquireResources / ReleaseResources).
         private int _resourceRefCount = 1;
 
+        // Written by ConnectAsync until the connection is Open; the receive loop replaces a drained prefetch wrapper by
+        // compare-exchange, and whoever exchanges it out (the finalization, or a connect that failed after it) disposes it.
         private Stream _stream;
+
+        // Set once by ConnectAsync, before the connection is Open. The receive loop owns the reader and disposes it; the
+        // assembler is the receive loop's until the last resource reference is released; the queue locks itself.
         private IWebSocketTransport _transport;
         private WebSocketConnectionOptions _options;
         private WebSocketFrameReader _frameReader;
         private MessageAssembler _messageAssembler;
         private BoundedAsyncQueue<WebSocketMessage> _receiveQueue;
 
+        // Published by ConnectAsync; whoever exchanges it out (the finalization) cancels and disposes it.
         private CancellationTokenSource _lifecycleCts;
-        private CancellationTokenSource _keepAliveCts;
+
+        // Published once by ConnectAsync, Volatile.
         private Task _receiveLoopTask;
 
-        // Set once the receive loop was recorded as abandoned socket I/O (TrackAbandonedReceiveLoop, #375).
+        // Interlocked owned: set once the receive loop was recorded as abandoned socket I/O
+        // (TrackAbandonedReceiveLoop, #375).
         private int _receiveLoopTracked;
-        private Task _keepAliveTask;
-
-        // #1126: written by the receive loop and FinalizeClose on any thread and read from user threads, so
-        // every access goes through Volatile/Interlocked. The close status is published as one immutable
-        // holder (a struct of two fields plus a flag could be read torn). _receivedCloseStatus is the first
-        // valid Close frame the peer sent, set once by the receive loop: it is the connection close code
-        // (RFC 6455 section 7.1.5, #1127). _closeStatus is the final status FinalizeClose publishes.
-        private Exception _terminalError;
-        private CloseStatusHolder _closeStatus;
-        private CloseStatusHolder _receivedCloseStatus;
-
-        // #1123: completed once a local close (CloseAsync, DisposeAsync) starts. From then on the receive
-        // loop no longer waits for room in the receive queue: a data message that does not fit is discarded
-        // so the loop reaches the peer's Close. Never reset; continuations run asynchronously.
-        private readonly TaskCompletionSource<bool> _localCloseStarted =
-            new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
 
         // Data messages discarded because the receive queue was full after a local close started (#1123).
         // Interlocked owned; diagnostics and tests only.
         private long _closingDiscardedMessages;
 
+        // Set once by ConnectAsync, before the connection is Open. The last resource release exchanges the active
+        // extensions out and disposes them.
         private string _subProtocol;
         private IReadOnlyList<string> _negotiatedExtensions = Array.Empty<string>();
         private IReadOnlyList<IWebSocketExtension> _activeExtensions = Array.Empty<IWebSocketExtension>();
         private byte _allowedRsvMask;
 
+        // Set once by ConnectAsync, before the connection is Open.
         private Uri _remoteUri;
         private DateTimeOffset _connectedAtUtc;
-
-        private long _lastActivityStopwatchTimestamp;
-        private long _lastActivityUtcTicks;
-        private long _lastApplicationMessageStopwatchTimestamp;
-        private long _lastPongTimestamp;
-        // The last keep-alive Ping (counter and send timestamp), published before its write so a Pong that
-        // arrives at once is matched (#1130). Written by the keep-alive loop, read by the receive loop; Volatile.
-        private KeepAlivePing _lastPing;
-        private long _pingCounter;
-
-        // Receive-loop backpressure (#78): 1 while the read loop waits for space in _receiveQueue,
-        // plus the Stopwatch timestamp of the last time such a wait ended. Interlocked/Volatile owned.
-        private int _receiveParked;
-        private long _receiveUnparkedTimestamp;
-
-        // Keep-alive iterations that skipped a ping or forgave a pong timeout because of local backpressure.
-        // Interlocked owned; diagnostics and tests only.
-        private long _keepAliveBackpressureSkips;
-
-        // Keep-alive liveness (#1131, #1132), Interlocked owned; diagnostics and tests only: pong windows
-        // extended because bytes arrived (or the application resumed) during them, and pong timeouts that
-        // entered the grace re-check.
-        private long _keepAliveLivenessExtensions;
-        private long _keepAlivePongGraceWaits;
-
-        // Stopwatch timestamp of the last application resume the platform layer reported (#1132). Process
-        // wide: a suspension freezes every connection. Interlocked written and read (64-bit, 32-bit IL2CPP).
-        private static long s_applicationResumedTimestamp;
-        private TaskCompletionSource<long> _pongWaiter;
 
         // Null when WebSocketConnectionOptions.EnableMetrics is off (#1136); assigned once, before the loops start.
         private WebSocketMetricsCollector _metrics;
 
         // Interface typed: the implementation is reached only through the options' opt-in, see
-        // WebSocketConnectionOptions.EnableHealthMonitoring (#1136).
+        // WebSocketConnectionOptions.EnableHealthMonitoring (#1136). Published by ConnectAsync, taken by the
+        // finalization; Volatile/Interlocked.
         private IWebSocketHealthMonitor _healthMonitor;
 
         // #1480: raises MetricsUpdated and ConnectionQualityChanged off the receive loop, the keep-alive loop and
@@ -129,6 +100,8 @@ namespace TurboHTTP.WebSocket
         public WebSocketConnection()
         {
             _sendPipeline = new WebSocketSendPipeline(this);
+            _close = new WebSocketCloseCoordinator(this, _sendPipeline);
+            _keepAlive = new WebSocketKeepAliveMonitor(this, _sendPipeline, _close);
             _diagnostics = new WebSocketDiagnosticsDispatcher(RaiseMetricsUpdated, RaiseConnectionQualityChanged);
         }
 
@@ -171,26 +144,26 @@ namespace TurboHTTP.WebSocket
         {
             get
             {
-                long ticks = Volatile.Read(ref _lastActivityUtcTicks);
+                long ticks = _keepAlive.LastActivityUtcTicks;
                 return ticks > 0
                     ? new DateTimeOffset(ticks, TimeSpan.Zero)
                     : default;
             }
         }
 
-        public Exception TerminalError => Volatile.Read(ref _terminalError);
+        public Exception TerminalError => _close.TerminalError;
 
         /// <summary>
         /// Number of keep-alive iterations that skipped a ping or forgave a pong timeout because the read
         /// loop was parked on the full receive queue (#78).
         /// </summary>
-        internal long KeepAliveBackpressureSkips => Interlocked.Read(ref _keepAliveBackpressureSkips);
+        internal long KeepAliveBackpressureSkips => _keepAlive.BackpressureSkips;
 
         /// <summary>Pong windows the keep-alive extended because the peer sent bytes or the app resumed (#1131).</summary>
-        internal long KeepAliveLivenessExtensions => Interlocked.Read(ref _keepAliveLivenessExtensions);
+        internal long KeepAliveLivenessExtensions => _keepAlive.LivenessExtensions;
 
         /// <summary>Pong timeouts that entered the grace re-check before declaring the peer dead (#1132).</summary>
-        internal long KeepAlivePongGraceWaits => Interlocked.Read(ref _keepAlivePongGraceWaits);
+        internal long KeepAlivePongGraceWaits => _keepAlive.PongGraceWaits;
 
         /// <summary>
         /// Tests only: replaces the keep-alive grace period (default: the smaller of PongTimeout and
@@ -207,14 +180,20 @@ namespace TurboHTTP.WebSocket
         /// <summary>Tests only (#1480): the diagnostics dispatcher's current or last worker.</summary>
         internal Task DiagnosticsWorkerTask => _diagnostics.WorkerTask;
 
-        /// <summary>The transport stream frames are written to; null once the connection released it.</summary>
-        internal Stream SendStream => Volatile.Read(ref _stream);
+        /// <summary>The transport stream; null once the connection released it.</summary>
+        internal Stream TransportStream => Volatile.Read(ref _stream);
+
+        /// <summary>The receive loop; null before the connection opened.</summary>
+        internal Task ReceiveLoopTask => Volatile.Read(ref _receiveLoopTask);
 
         /// <summary>The negotiated extensions; a sender reads them under its resource reference (#84).</summary>
         internal IReadOnlyList<IWebSocketExtension> ActiveExtensions => _activeExtensions;
 
         /// <summary>The collector, null when metrics are off (#1136).</summary>
         internal WebSocketMetricsCollector MetricsCollector => _metrics;
+
+        /// <summary>The monitor, null when health monitoring is off or the connection was finalized (#1126).</summary>
+        internal IWebSocketHealthMonitor HealthMonitor => Volatile.Read(ref _healthMonitor);
 
         // Tests only (#1156): the lock publishing takes.
         internal object DiagnosticsSyncRoot => _diagnostics.SyncRoot;
@@ -228,36 +207,26 @@ namespace TurboHTTP.WebSocket
         /// </summary>
         internal static void NotifyApplicationResumed()
         {
-            Interlocked.Exchange(ref s_applicationResumedTimestamp, System.Diagnostics.Stopwatch.GetTimestamp());
+            WebSocketKeepAliveMonitor.NotifyApplicationResumed();
         }
 
         /// <summary>Stopwatch timestamp of the last <see cref="NotifyApplicationResumed"/> (zero if none).</summary>
-        internal static long ApplicationResumedTimestamp => Interlocked.Read(ref s_applicationResumedTimestamp);
+        internal static long ApplicationResumedTimestamp => WebSocketKeepAliveMonitor.ApplicationResumedTimestamp;
 
         // Diagnostics and tests only (#80): receive-loop parking and the delivery queue's byte budget.
-        internal bool IsReceiveLoopParked => Volatile.Read(ref _receiveParked) != 0;
+        internal bool IsReceiveLoopParked => _keepAlive.IsReceiveParked;
 
         internal int ReceiveQueueCount => _receiveQueue?.Count ?? 0;
 
         internal long ReceiveQueueBytes => _receiveQueue?.QueuedBytes ?? 0;
 
-        public WebSocketCloseStatus? CloseStatus => ReadCloseStatus();
+        public WebSocketCloseStatus? CloseStatus => _close.ReadStatus();
 
         /// <summary>Data messages dropped on a full receive queue after a local close started (#1123).</summary>
         internal long ClosingDiscardedMessages => Interlocked.Read(ref _closingDiscardedMessages);
 
         /// <summary>True while a keep-alive/idle timer source is published and not yet released (#1138).</summary>
-        internal bool KeepAliveSourceHeld => Volatile.Read(ref _keepAliveCts) != null;
-
-        /// <summary>
-        /// The final close status once FinalizeClose ran, else the status of the peer's Close frame if one was
-        /// received, else null. Each holder is published whole, so code and reason always belong together (#1126).
-        /// </summary>
-        private WebSocketCloseStatus? ReadCloseStatus()
-        {
-            var holder = Volatile.Read(ref _closeStatus) ?? Volatile.Read(ref _receivedCloseStatus);
-            return holder?.Value;
-        }
+        internal bool KeepAliveSourceHeld => _keepAlive.TimerSourceHeld;
 
         /// <summary>
         /// Throws <see cref="ArgumentException"/> unless <paramref name="uri"/> is an absolute ws or wss URI
@@ -277,16 +246,6 @@ namespace TurboHTTP.WebSocket
             {
                 throw new ArgumentException("WebSocket URI scheme must be 'ws' or 'wss'.", nameof(uri));
             }
-        }
-
-        private sealed class CloseStatusHolder
-        {
-            public CloseStatusHolder(WebSocketCloseStatus value)
-            {
-                Value = value;
-            }
-
-            public WebSocketCloseStatus Value { get; }
         }
 
         /// <summary>
@@ -364,6 +323,7 @@ namespace TurboHTTP.WebSocket
             _transport = transport;
             _options = options;
             _sendPipeline.Open(options);
+            _close.Open(options);
             _messageAssembler = new MessageAssembler(options.MaxMessageSize, options.MaxFragmentCount);
             _receiveQueue = WebSocketMessageQueue.Create(options);
             // #1135: Abort or Dispose during the connect cancels the transport connect and the handshake
@@ -372,7 +332,7 @@ namespace TurboHTTP.WebSocket
             var lifecycleCts = new CancellationTokenSource();
             var lifecycleToken = lifecycleCts.Token;
             Interlocked.Exchange(ref _lifecycleCts, lifecycleCts);
-            if (Volatile.Read(ref _finalized) != 0)
+            if (_close.IsFinalized)
                 CancelAndDisposeAfterTaskCompletion(ref _lifecycleCts, null);
 
             List<IWebSocketExtension> configuredExtensions = null;
@@ -500,8 +460,7 @@ namespace TurboHTTP.WebSocket
                     _stream = new PrefetchedStream(_stream, handshakeResult.PrefetchedBytes);
                 }
 
-                TouchActivity(applicationMessage: false);
-                Interlocked.Exchange(ref _lastPongTimestamp, System.Diagnostics.Stopwatch.GetTimestamp());
+                _keepAlive.Open(options, _frameReader);
 
                 if (!TryTransitionState(WebSocketState.Connecting, WebSocketState.Open))
                 {
@@ -517,29 +476,7 @@ namespace TurboHTTP.WebSocket
                 // (#1652) and can reach its end (a Close frame and EOF right behind the 101) before the rest of
                 // this method does, so the connection may already be finalized below.
                 Volatile.Write(ref _receiveLoopTask, ReceiveLoopAsync(lifecycleToken));
-
-                // The idle timer runs on its own, so IdleTimeout holds with PingInterval zero (#1137). Both
-                // timer loops share _keepAliveCts; FinalizeClose cancels it and disposes it once both ended.
-                bool keepAlive = _options.PingInterval > TimeSpan.Zero;
-                bool idleTimeout = _options.IdleTimeout > TimeSpan.Zero;
-                // #1138: no timers for a connection the loop already finalized. Otherwise the source is built and
-                // used through a local (FinalizeClose may clear the field at any time), the task is published
-                // before the source, and finalization is re-checked after publishing: a close that ran in
-                // between (FinalizeClose found no source) leaves no undisposed source behind.
-                if ((keepAlive || idleTimeout) && Volatile.Read(ref _finalized) == 0)
-                {
-                    var keepAliveCts = CancellationTokenSource.CreateLinkedTokenSource(lifecycleToken);
-                    var timerToken = keepAliveCts.Token;
-                    var keepAliveTask = keepAlive ? RunKeepAliveLoopAsync(timerToken) : null;
-                    var idleTask = idleTimeout ? RunIdleTimeoutLoopAsync(timerToken) : null;
-                    var timersTask = keepAliveTask == null ? idleTask
-                        : idleTask == null ? keepAliveTask
-                        : Task.WhenAll(keepAliveTask, idleTask);
-                    Volatile.Write(ref _keepAliveTask, timersTask);
-                    Interlocked.Exchange(ref _keepAliveCts, keepAliveCts);
-                    if (Volatile.Read(ref _finalized) != 0)
-                        CancelAndDisposeAfterTaskCompletion(ref _keepAliveCts, timersTask);
-                }
+                _keepAlive.Start(lifecycleToken);
             }
             catch (Exception ex) when (ct.IsCancellationRequested &&
                                        (ex is OperationCanceledException || handshakeToken.IsCancellationRequested))
@@ -669,20 +606,6 @@ namespace TurboHTTP.WebSocket
                 effectiveMessage,
                 closeCode: closeCode,
                 closeReason: effectiveMessage);
-        }
-
-        /// <summary>One keep-alive Ping: the counter it carries and its Stopwatch send timestamp (#1130).</summary>
-        private sealed class KeepAlivePing
-        {
-            public KeepAlivePing(long counter, long timestamp)
-            {
-                Counter = counter;
-                Timestamp = timestamp;
-            }
-
-            public long Counter { get; }
-
-            public long Timestamp { get; }
         }
     }
 }
