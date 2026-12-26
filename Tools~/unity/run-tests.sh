@@ -16,6 +16,8 @@
 # host project, and writes results-StandaloneWindows64-<backend>-<ts>.xml, the name platform_matrix.py reads for
 # the standalone-windows cell. The player opens a window on the host's desktop: it is not headless. The gates use
 # the Player-StandaloneWindows64 entries of Tools~/unity/skip-baseline.txt.
+# Both standalone platforms run with vsync off in every quality level of the standalone project (#1939): the player
+# sends one result message per frame, and Windows draws a covered window at about one frame per second with vsync on.
 # --platform StandaloneOSX does the same with a macOS editor on a Mac (#286): results-StandaloneOSX-<backend>-<ts>.xml
 # (the standalone-macos cell) and the Player-StandaloneOSX baseline entries.
 #
@@ -172,6 +174,26 @@ new = text[:m.start()] + block + text[m.end():]
 if new != text:
     open(path, "w", encoding="utf-8").write(new)
 PY
+
+# Vsync off for the standalone test player, in every quality level and on every run, so a project from an earlier
+# run gets it too (#1939).
+if [ "$standalone" = 1 ]; then
+  python3 - "$proj/ProjectSettings/QualitySettings.asset" <<'PY'
+import os, re, sys
+path = sys.argv[1]
+text = ""
+if os.path.isfile(path):
+    with open(path, encoding="utf-8", newline="") as f:
+        text = f.read()
+new, levels = re.subn(r"^([ \t]+vSyncCount:)[ \t]*\d+", r"\1 0", text, flags=re.M)
+if not levels:
+    print("run-tests: no vSyncCount in " + path, file=sys.stderr)
+    sys.exit(2)
+if new != text:
+    with open(path, "w", encoding="utf-8", newline="") as f:
+        f.write(new)
+PY
+fi
 
 # The standalone test player's scripting backend and stripping level, set by the Test Runner's build hook (#404). Only
 # the standalone project gets the hook; the backend reaches it as -turbohttpBackend on the editor command line.
