@@ -63,8 +63,8 @@ namespace TurboHTTP.Parallel
         }
 
         /// <summary>
-        /// The failure that decided the call, then the other failures in input order. A cancellation of another
-        /// send only reports that this group cancelled it, so it is left out.
+        /// The failure that decided the call, then the other failures in input order. A plain cancellation of
+        /// another send only reports that this group cancelled it, so it is left out.
         /// </summary>
         internal List<Exception> CollectFailures()
         {
@@ -72,11 +72,18 @@ namespace TurboHTTP.Parallel
             var failures = new List<Exception> { Errors[first] };
             for (int i = 0; i < Errors.Length; i++)
             {
-                if (i != first && Errors[i] != null && !(Errors[i] is OperationCanceledException))
+                if (i != first && Errors[i] != null && !IsPlainCancellation(Errors[i]))
                     failures.Add(Errors[i]);
             }
 
             return failures;
+        }
+
+        // A subtype carries information the caller can act on (a request queued for replay), so it is a failure.
+        private static bool IsPlainCancellation(Exception error)
+        {
+            var type = error.GetType();
+            return type == typeof(OperationCanceledException) || type == typeof(TaskCanceledException);
         }
 
         /// <summary>Disposes every response. A throwing body owner does not keep the others from being disposed.</summary>

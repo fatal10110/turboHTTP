@@ -128,7 +128,8 @@ namespace TurboHTTP.Parallel
         /// </exception>
         /// <exception cref="AggregateException">
         /// A request failed. The first inner exception is the failure that stopped the call; the failures of other
-        /// requests follow in input order. Requests that ended only because the call cancelled them are left out.
+        /// requests follow in input order. Requests that ended with a plain <see cref="OperationCanceledException"/>
+        /// or <see cref="TaskCanceledException"/>, as those the call cancelled do, are left out.
         /// </exception>
         /// <exception cref="OperationCanceledException">
         /// <paramref name="cancellationToken"/> was cancelled and not every request got a response.

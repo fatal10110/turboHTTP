@@ -78,6 +78,28 @@ namespace TurboHTTP.Tests.ParallelRequests
         }
 
         [Test]
+        public void SiblingCancellation_IsLeftOut_UnlessItsTypeSaysMore()
+        {
+            AssertAsync.Run(async () =>
+            {
+                using var server = new ParallelTestServer(ignoreCancellation: true);
+                var all = server.Client.AllOrNoneAsync(server.Get("a", "b", "c", "d"));
+                await Task.WhenAll(
+                    server.Started("a"), server.Started("b"), server.Started("c"), server.Started("d"));
+
+                var first = server.Fail("a");
+                await server.CancelSeen("b");
+                var queued = new QueuedForReplayException();
+                server.Fail("b", queued);
+                server.Fail("c", new OperationCanceledException());
+                server.Fail("d", new TaskCanceledException());
+
+                var error = AssertAsync.ThrowsAsync<AggregateException>(() => all);
+                CollectionAssert.AreEqual(new Exception[] { first, queued }, error.InnerExceptions);
+            }, Bound);
+        }
+
+        [Test]
         public void CallerCancel_IsACancel_AndDisposesReceivedResponses()
         {
             AssertAsync.Run(async () =>
@@ -110,6 +132,11 @@ namespace TurboHTTP.Tests.ParallelRequests
                 Assert.IsInstanceOf<OperationCanceledException>(error.InnerException);
                 await Task.CompletedTask;
             }, Bound);
+        }
+
+        // Like BackgroundRequestQueuedException: a cancellation the caller has to know about.
+        private sealed class QueuedForReplayException : OperationCanceledException
+        {
         }
     }
 }
