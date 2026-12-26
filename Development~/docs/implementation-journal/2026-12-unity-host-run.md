@@ -455,3 +455,91 @@ Linux x86_64, .NET 8. Recorded as reported.
   3 INFORMATIONAL. Run in 13 case groups with a fresh server each, after a single full run died when `wstest` ran out of memory.
 - **Soak:** 1 h, seed 114, 8 workers, 5 profiles: 57,690 operations, 0 failures. Heap grew 1.99 MiB (limit 10). No pooled buffer or
   connection was left after dispose.
+
+## 2026-12-26: Editor, Windows, Linux and Android emulators (main 84e50909)
+
+Everything ran from 84e50909. One Unity process at a time. Android suites are IL2CPP, Stripping High. No phone run was
+asked for.
+
+| Run | Total | Passed | Failed | Skipped | Skip gate |
+| --- | --- | --- | --- | --- | --- |
+| EditMode | 161 | 161 | 0 | 0 | pass |
+| PlayMode | 10439 | 10415 | 3 | 21 | pass (16 of 16) |
+| ExternalNetwork (Editor) | 55 | 41 | 0 | 14 | filtered |
+| UniTask adapters (Editor) | 15 | 15 | 0 | 0 | filtered |
+| Win64 Mono test player, vsync off (below) | 10385 | 10358 | 4 | 23 | pass (18 of 18) |
+| Win64 IL2CPP test player (High), vsync off | 10385 | 10358 | 4 | 23 | pass (18 of 18) |
+| Linux Mono test player (WSL2, incremental GC off), run 1 | 10385 | 10349 | 3 | 33 | no baseline |
+| Linux Mono, run 2 | 10385 | 10349 | 3 | 33 | no baseline |
+| Linux Mono, run 3 | 10385 | 10346 | 6 | 33 | no baseline |
+| Emulator API 23 | 10420 | 10391 | 4 | 25 | pass (20 of 20) |
+| Emulator API 26, second attempt | 10420 | 10391 | 4 | 25 | pass |
+| Emulator API 29 | 10420 | 10391 | 4 | 25 | pass |
+| Emulator API 33 | 10420 | 10391 | 4 | 25 | pass |
+| Emulator API 36 | 10420 | 10391 | 4 | 25 | pass |
+
+No emulator level shows a stall.
+
+Failures, by issue. Causes marked "likely" come from reading the code and were not proven.
+
+| Issue | Tests | Where |
+| --- | --- | --- |
+| #1938 (new) | `IdleClose_LongestTimeout_IsWaitedForInSteps` in 3 fixtures: the test expects a clamp that a 10 MHz `Stopwatch` does not reach; the product is not affected | everywhere |
+| #1940 (new) | `StartupReplayedWithinOneFrame_IsUndoneByTheRemovedHook` reads a stack trace that is empty there | all emulators |
+| #1941 (new) | `IdleTimers_DisposedConnection_*` and `IdleTimers_StalledReader_*`; likely races with the virtual test clock | Linux run 3 only |
+| #1719 | `SendRequest_Authority_IsAsciiAndSingleBracketed`: `+1 ByteArrayPool arrays outstanding`, the first time off the phone | Linux run 3 only |
+| #1942 (new) | `StreamedClip_PlaysToTheEnd_WhileItsFileIsKept`; likely one slow frame. 3 of 3 filtered reruns pass | Win64 Mono, 1 of 4 |
+| #1324 | interceptor dispose order | Win64 IL2CPP |
+
+**Two Win64 runs were stopped without a result (#1939).** The player's window was fully covered, so with vsync on it
+drew about one frame per second, and the Test Framework sends one result message per frame. The Mono run was stopped
+after 49 minutes and the IL2CPP run after 28. The results above are from the reruns with `vSyncCount: 0` in the
+throwaway test project, which took 7.7 and 12 minutes. The package was not changed.
+
+API 26 also needed a second attempt: a `com.android.systemui` crash dialog held the foreground in the first, as on
+2026-12-22.
+
+The failures of 2026-12-25 under #1903 to #1911, #1913 and #1720 did not occur in any run, and the skip gate of #1912
+passes on every gated target. #1910, #1911 and #1913 were intermittent before, so for them this is no proof.
+
+ExternalNetwork: 13 of the 14 skips are the usual ones. The other is `WrapAsync_ExpiredCert_ThrowsFatalAlert`, because
+`expired.badssl.com` did not answer.
+
+Allocation gates, all pass (bytes per DATA frame or read, observed / budget):
+
+| Target | HTTP/2 uploads | HTTP/2 reads |
+| --- | --- | --- |
+| Win64 Mono | 417 to 418 / 448 | 208 / 400 |
+| Win64 IL2CPP | 474 to 475 / 488 | 217 / 416 |
+| Linux Mono | 416 to 417 / 448 | 207 / 400 |
+| Android x86_64, all levels | 473 to 474 / 488 | 217 / 416 |
+
+`platform_matrix.py --fresh --gate` over the day's ten full-suite files (Linux run 1) exits 1. The certification
+metrics pass on
+every row.
+- **pass:** editor-editmode.
+- **fail:** editor-playmode, standalone-windows, standalone-linux and android-il2cpp-x86_64-emulator, from the
+  failures above.
+- **needs-device-validation:** android-il2cpp-arm64, standalone-macos and ios-il2cpp.
+- **policy-disabled:** webgl.
+
+Player smoke, all PASS on the first run:
+
+| Player | PASS / SKIP | h2 rows: download / upload / 100 streams / cancel, ms |
+| --- | --- | --- |
+| win64-mono | 7 / 12 | - |
+| win64-mono, `--stripping High --network` | 8 / 11 | - |
+| win64-il2cpp | 7 / 12 | - |
+| win64-il2cpp, `--bouncycastle --network` | 13 / 6 | 299 / 204 / 73 / 357 |
+| API 33 emulator, `--bouncycastle --network --suspend` | 15 / 4 | 684 / 465 / 250 / 752 |
+| API 33 emulator, `--background` | 8 / 11 | - |
+
+`ws-suspend-resume` on API 33: a real process freeze of 10 s, `background=11.5s max-ping-gap=11.2s`, no ping in flight
+at the
+pause, `resume-signal=yes`. The TLS timeout of #1914 did not occur in this one run.
+
+Not run:
+- **Phone:** the suites, both smokes, UniTask on a player (#1644), the suspend cycles (#1312) and the idle-close check
+  of #717.
+- **iOS and macOS:** no Mac on this host.
+- **Samples:** last run on 2026-12-25.
