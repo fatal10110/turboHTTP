@@ -242,7 +242,7 @@ namespace TurboHTTP.Tests.Transport.Tls
             Assert.AreSame(random, getReseeded.Invoke(null, null), "One generator is shared by every handshake.");
 
             var seen = new ConcurrentDictionary<string, bool>();
-            Parallel.For(0, 8, _ =>
+            System.Threading.Tasks.Parallel.For(0, 8, _ =>
             {
                 for (int i = 0; i < 2000; i++)
                 {

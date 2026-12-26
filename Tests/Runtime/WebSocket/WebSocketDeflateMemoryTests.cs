@@ -164,7 +164,7 @@ namespace TurboHTTP.Tests.WebSocket
             byte[] plain = JsonLike(20 * KiB);
             byte[] wire = Compress(extension, plain);
 
-            Parallel.Invoke(
+            System.Threading.Tasks.Parallel.Invoke(
                 () =>
                 {
                     for (int i = 0; i < 100; i++)

@@ -57,6 +57,7 @@
     <Reference Include="TurboHTTP.Unity" HintPath="$(ShadowBin)TurboHTTP.Unity.dll" />
     <Reference Include="TurboHTTP.Testing" HintPath="$(ShadowBin)TurboHTTP.Testing.dll" />
     <Reference Include="TurboHTTP.RateLimit" HintPath="$(ShadowBin)TurboHTTP.RateLimit.dll" />
+    <Reference Include="TurboHTTP.Parallel" HintPath="$(ShadowBin)TurboHTTP.Parallel.dll" />
     <Reference Include="TurboHTTP.JSON" HintPath="$(ShadowBin)TurboHTTP.JSON.dll" />
     <Reference Include="TurboHTTP.Middleware" HintPath="$(ShadowBin)TurboHTTP.Middleware.dll" />
     <Reference Include="TurboHTTP.PublicSuffix" HintPath="$(ShadowBin)TurboHTTP.PublicSuffix.dll" />
