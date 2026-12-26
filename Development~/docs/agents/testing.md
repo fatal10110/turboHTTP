@@ -69,7 +69,7 @@ in `tooling.md`.
   `WebSocketConnectionOptions`, or on the `UHttpClientOptions` when it connects through the client. Only
   tests of the policy itself set `AllowCleartext` directly on WebSocket options. The default is true
   everywhere else, so a missing opt-in shows only on a device or, for a Unity-free test, in the
-  mobile-cleartext run of the `unit` job (#1917, "Unity-free unit job"). A `[UnityTest]` or a test that names
+  `unit (mobile-cleartext)` job (#1917, "Unity-free unit job"). A `[UnityTest]` or a test that names
   an engine type is not in that run: check its opt-in by hand.
 - Player-safe test data (#321): write files under `TestTempPath.Root` or `TestTempPath.NewDirectory`
   (`Tests/Runtime/Support/TestTempPath.cs`), never `Path.GetTempPath()`, which is the unwritable
@@ -157,13 +157,13 @@ The required check `ci` needs the `unit` job, which runs the engine-free part of
   (default transports, the JSON bridge, the BouncyCastle provider); `JsonUtilitySerializer` stays
   unregistered (native engine code).
 - **Run it locally:** `'Tools~/unit-tests/run.sh'` (add `--no-shadow-build` to reuse `.build/shadow`,
-  `--filter 'FullyQualifiedName~CookieJar'` to narrow, `--shard http2|rest` for one CI half).
+  `--filter 'FullyQualifiedName~CookieJar'` to narrow, `--shard http2|rest` or `--mobile-cleartext` for one CI job).
   Exit 0 pass, 1 failure, 2 usage, 3 dotnet missing;
   TRX results in `.build/unit/results`. About 2 minutes for the tests after the build on a 4-core box.
-- **Two CI jobs:** `unit (http2)` runs the `TurboHTTP.Tests.Transport.Http2` namespace, about half of the test
-  time; `unit (rest)` runs every other test and the shipped-build project. `rest` is the complement of `http2`,
-  so a new test always runs in one of them.
-- **Mobile cleartext default (#1917):** `unit (rest)` then runs `run.sh --mobile-cleartext`: only the tests that use
+- **Three parallel CI jobs:** `unit (http2)` runs the `TurboHTTP.Tests.Transport.Http2` namespace; `unit (rest)`
+  runs every other test and the shipped-build project. `rest` is the complement of `http2`, so a new test always
+  runs in one of them. `unit (mobile-cleartext)` repeats the socket tests (next item).
+- **Mobile cleartext default (#1917):** `unit (mobile-cleartext)` runs `run.sh --mobile-cleartext`: only the tests that use
   a socket or a `ws://` URL (`socket_tests.py` selects them from the file text; `--files` lists them), against the
   `editor-mobile-cleartext` shadow variant, where `AllowCleartext` defaults to false as on iOS and Android. A failure
   "Cleartext http:// request is not permitted" means the test needs the opt-in ("Writing tests"); do not exclude it.

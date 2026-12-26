@@ -42,8 +42,9 @@ runs with the skip baseline, the `ExternalNetwork` run, player builds) are run b
 editor shadow variant, compiles every `Tests/Runtime` file that mentions none of `UnityEngine`,
 `UnityEditor` or `UnityTest` into `Tools~/unit-tests/TurboHTTP.UnitTests.csproj` (NuGet NUnit 3.14, assembly
 name `TurboHTTP.Tests.Runtime` for the `InternalsVisibleTo` grants) and runs `dotnet test` without the
-`ExternalNetwork` category. CI splits it into two jobs (`--shard http2|rest`). On failure a job uploads its TRX
-file (`unit-test-results-<shard>`). Selection, exclusions and local use: `testing.md`, "Unity-free unit job".
+`ExternalNetwork` category. CI runs it as three parallel jobs (`--shard http2`, `--shard rest`,
+`--mobile-cleartext`). On failure a job uploads its TRX file (`unit-test-results-<job>`). Selection,
+exclusions and local use: `testing.md`, "Unity-free unit job".
 
 Why a shadow build: Unity compiles the package itself, but CI and agents need compiler errors
 and analyzers without a Unity install or license. `Tools~/ci/shadow_build.py` generates one
