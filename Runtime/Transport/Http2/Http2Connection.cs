@@ -80,6 +80,9 @@ namespace TurboHTTP.Transport.Http2
         private int _sendHeaderTableSize = Http2Constants.DefaultHeaderTableSize;
         // INITIAL_WINDOW_SIZE senders may use.
         private int _sendInitialWindowSize = Http2Constants.DefaultInitialWindowSize;
+        // MAX_CONCURRENT_STREAMS for new streams, read under _streamCreateLock. Starts at the limit assumed until
+        // the server's SETTINGS arrive.
+        private int _sendMaxConcurrentStreams = MaxConcurrentStreamsBeforeServerSettings;
         // Part of every stream send window not yet usable: the INITIAL_WINDOW_SIZE increase still waiting
         // for its ACK. Stream windows follow the peer's latest value (so WINDOW_UPDATE overflow checks stay
         // exact); senders subtract this (SendableStreamWindow). Never below _remoteSettings.InitialWindowSize
@@ -559,7 +562,7 @@ namespace TurboHTTP.Transport.Http2
                         // The slot was reserved against the limit in force then; a SETTINGS frame applied
                         // since may have lowered it (RFC 9113 Section 5.1.2). Opening the stream anyway
                         // would exceed the peer's limit, so the request is refused unsent (replayable).
-                        if (OpenStreamCount >= PeerMaxConcurrentStreamsLocked)
+                        if (OpenStreamCount >= _sendMaxConcurrentStreams)
                             throw CreateLimitLoweredException();
 
                         streamId = AllocateNextStreamId();

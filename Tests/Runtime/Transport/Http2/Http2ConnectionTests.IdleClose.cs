@@ -131,6 +131,29 @@ namespace TurboHTTP.Tests.Transport.Http2
             });
         }
 
+        /// <summary>
+        /// The peer has the SETTINGS ACK while its writer is still inside the write (#1948). A maintenance tick
+        /// then keeps its loop until the next tick, so <see cref="WaitForIdleWaitAsync"/> must not tick yet.
+        /// </summary>
+        [Test]
+        public void IdleClose_WhileASettingsAckIsStillBeingWritten_TheIdleWaitStartsAfterIt()
+        {
+            AssertAsync.Run(async () =>
+            {
+                using var cts = new CancellationTokenSource(10000);
+                GatedWriteStream gate = null;
+                var (conn, serverCodec, clock) = await CreateIdleClosingConnectionAsync(
+                    cts.Token, inner => gate = new GatedWriteStream(inner));
+                _ = gate.HoldAfterWrite(count => count == Http2Constants.FrameHeaderSize);
+                await SendMaxConcurrentStreamsAndAwaitAckAsync(serverCodec, 0, cts.Token);
+
+                var idleWait = WaitForIdleWaitAsync(conn, clock, cts.Token);
+                Assert.IsFalse(idleWait.IsCompleted, "the SETTINGS ACK is still being written");
+                gate.Release();
+                await idleWait;
+            });
+        }
+
         /// <summary>A peer limit of 0 leaves the connection without streams while a request waits on it.</summary>
         [Test]
         public void IdleClose_RequestWaitingForASlot_KeepsTheConnection()
@@ -219,22 +242,25 @@ namespace TurboHTTP.Tests.Transport.Http2
 #endif
 
         private async Task<(Http2Connection Connection, Http2FrameCodec ServerCodec, VirtualTimerClock Clock)>
-            CreateIdleClosingConnectionAsync(CancellationToken ct)
+            CreateIdleClosingConnectionAsync(CancellationToken ct, Func<Stream, Stream> wrapClientStream = null)
         {
             var clock = new VirtualTimerClock();
             var (conn, serverStream, _) = await CreateInitializedConnectionAsync(
                 ct,
                 new Http2Options { PingInterval = TimeSpan.Zero },
+                wrapClientStream: wrapClientStream,
                 testTuning: clock.Tune(),
                 connectionIdleTimeout: IdleCloseTimeout);
             await WaitForConditionAsync(() => clock.Pending(MaintenanceInterval) == 1, ct);
             return (conn, new Http2FrameCodec(serverStream), clock);
         }
 
-        // The maintenance tick that finds the connection idle; the idle wait is then its only timer.
+        // The maintenance tick that finds the connection idle; the idle wait is then its only timer. A frame write
+        // still in flight at that tick keeps the maintenance loop, and nothing here would advance to the next one.
         private static async Task WaitForIdleWaitAsync(
             Http2Connection conn, VirtualTimerClock clock, CancellationToken ct)
         {
+            await WaitForNoWriteAsync(conn, ct);
             await WaitForConditionAsync(() => clock.Pending(MaintenanceInterval) == 1, ct);
             clock.Advance(MaintenanceInterval);
             await WaitForConditionAsync(() => !conn.IsMaintenanceRunning && clock.PendingDelays == 1, ct);
