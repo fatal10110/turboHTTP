@@ -173,12 +173,9 @@ namespace TurboHTTP.Transport.Http2
         // (Section 5.1.2). 100 is the smallest limit Section 6.5.2 recommends, so a burst rarely exceeds it.
         internal const int MaxConcurrentStreamsBeforeServerSettings = 100;
 
-        private int PeerMaxConcurrentStreamsLocked =>
-            _serverSettingsApplied ? _remoteSettings.MaxConcurrentStreams : MaxConcurrentStreamsBeforeServerSettings;
-
         private int FreeStreamSlotsLocked()
         {
-            long free = (long)PeerMaxConcurrentStreamsLocked - OpenStreamCount - _pendingAdmissions;
+            long free = (long)_sendMaxConcurrentStreams - OpenStreamCount - _pendingAdmissions;
             return free <= 0 ? 0 : free >= int.MaxValue ? int.MaxValue : (int)free;
         }
 
