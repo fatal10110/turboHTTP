@@ -615,6 +615,12 @@ namespace TurboHTTP.Transport.Http2
             _lifetimeCancellationToken = lifetimeToken;
         }
 
+        /// <summary>The request token, from <see cref="SetRequestCancellationToken"/> until the stream is pooled.</summary>
+        internal CancellationToken RequestCancellationToken => _requestCancellationToken;
+
+        /// <summary>The caller's own token, as long as <see cref="RequestCancellationToken"/>.</summary>
+        internal CancellationToken CallerCancellationToken => _callerCancellationToken;
+
         internal void HandleRequestCancellation()
         {
             if (Volatile.Read(ref _disposed) != 0)

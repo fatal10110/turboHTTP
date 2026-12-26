@@ -289,13 +289,13 @@ namespace TurboHTTP.Transport
             if (context == null)
                 throw new ArgumentNullException(nameof(context));
 
-            var effectiveRequest = PrepareEffectiveRequest(request, context);
+            request = PrepareEffectiveRequest(request, context);
 
             context.SetState(TransportBehaviorFlags.SelfDrainsResponseBody, true);
 
             try
             {
-                handler.OnRequestStart(effectiveRequest, context);
+                handler.OnRequestStart(request, context);
             }
             catch (Exception ex)
             {
@@ -310,9 +310,38 @@ namespace TurboHTTP.Transport
                 return;
             }
 
+            // The one async frame of the transport around a request that reuses an HTTP/2 connection (#1956): it owns
+            // the deadline and awaits the first attempt; repeats and cold paths have their own methods. A local that
+            // lives across the await costs every request its size.
             try
             {
-                await DispatchCoreAsync(effectiveRequest, handler, context, cancellationToken)
+                using var deadline = StartDeadline(request, context, cancellationToken);
+                var dialHost = PrepareAttempts(request, context, out var proxy);
+                Http2Connection reused = null;
+                Exception failure;
+                try
+                {
+                    await StartFirstAttempt(
+                            request, handler, context, dialHost, proxy, deadline, cancellationToken, out reused)
+                        .ConfigureAwait(false);
+                    return;
+                }
+                catch (Exception ex)
+                {
+                    failure = reused == null
+                        ? ex
+                        : EndFailedReuse(ex, reused, request, context, deadline, cancellationToken);
+                    if (!CanRepeat(failure, request, h2Attempt: 0, deadline))
+                    {
+                        if (reused == null)
+                            throw;
+
+                        ExceptionDispatchInfo.Capture(failure).Throw();
+                    }
+                }
+
+                await RepeatAttemptsAsync(
+                        failure, request, handler, context, dialHost, proxy, deadline, cancellationToken)
                     .ConfigureAwait(false);
             }
             catch (HandlerCallbackException handlerFault)
@@ -427,17 +456,7 @@ namespace TurboHTTP.Transport
         {
             try
             {
-                // The lifetime token lets a body cancelled by Dispose after the response started report a
-                // network error, not the deadline (#1338).
-                await connection.DispatchAsync(
-                        request,
-                        handler,
-                        context,
-                        ct,
-                        callerToken,
-                        _lifetimeCts.Token,
-                        signalExpectationFailedRetry: true,
-                        omitProxyAuthorization: inTunnel)
+                await StartOnH2Connection(connection, request, inTunnel, handler, context, ct, callerToken)
                     .ConfigureAwait(false);
             }
             catch (Exception) when (!connection.AcceptsNewStreams)
@@ -447,6 +466,26 @@ namespace TurboHTTP.Transport
             }
         }
 
+        // The lifetime token lets a body cancelled by Dispose after the response started report a network error, not
+        // the deadline (#1338).
+        private Task StartOnH2Connection(
+            Http2Connection connection,
+            UHttpRequest request,
+            bool inTunnel,
+            IHttpHandler handler,
+            RequestContext context,
+            CancellationToken ct,
+            CancellationToken callerToken) =>
+            connection.DispatchAsync(
+                request,
+                handler,
+                context,
+                ct,
+                callerToken,
+                _lifetimeCts.Token,
+                signalExpectationFailedRetry: true,
+                omitProxyAuthorization: inTunnel);
+
         private UHttpRequest PrepareEffectiveRequest(UHttpRequest request, RequestContext context)
         {
             if (request == null)
@@ -455,7 +494,7 @@ namespace TurboHTTP.Transport
             if (!ReferenceEquals(context?.Request, request))
                 context?.UpdateRequest(request);
 
-            // #667: the Expect-injected copy is dispatch input only (DispatchCoreAsync sends it), never
+            // #667: the Expect-injected copy is dispatch input only (DispatchAsync sends it), never
             // published through the context, so handlers, observers and the caller see the request they
             // built, without a header the application never set. The copy owns no content.
             return ShouldAutoInjectExpectContinue(request)
@@ -501,7 +540,7 @@ namespace TurboHTTP.Transport
         }
 
         /// <summary>
-        /// The request checks that need no connection (#626), run by DispatchCoreAsync before the dispatch
+        /// The request checks that need no connection (#626), run by PrepareAttempts before the dispatch
         /// loop leases one. Every caller field passes the validator the HTTP/2 pre-check and the HTTP/1.1
         /// serializer share (<see cref="HttpFieldValidator"/>, RFC 9110 Sections 5.1 and 5.5; RFC 9113
         /// Section 8.2.1), so both protocols reject the same fields. An http:// request always goes out
@@ -534,11 +573,11 @@ namespace TurboHTTP.Transport
             }
         }
 
-        private async Task DispatchCoreAsync(
-            UHttpRequest request,
-            IHttpHandler handler,
-            RequestContext context,
-            CancellationToken cancellationToken = default)
+        /// <summary>
+        /// Creates the deadline of a dispatch. The caller disposes it once the exchange has ended, repeats included.
+        /// </summary>
+        private RequestDeadline StartDeadline(
+            UHttpRequest request, RequestContext context, CancellationToken cancellationToken)
         {
             // #824: a disposed transport and an unusable timeout fail through handler.OnResponseError as
             // UHttpException(InvalidRequest), never as a raw exception out of DispatchAsync.
@@ -553,12 +592,20 @@ namespace TurboHTTP.Transport
             var timeout = context.GetEffectiveTimeout(request);
             bool enforceTimeout = IsTimerTimeout(timeout);
 
-            // 1. Create timeout enforcement (the transport lifetime is linked in: Dispose cancels it, #858). One
-            // source and one timer for the whole request, the first-byte bound included (#823).
-            using var deadline = new RequestDeadline(
+            // The transport lifetime is linked in: Dispose cancels it (#858). One source and one timer for the
+            // whole request, the first-byte bound included (#823).
+            return new RequestDeadline(
                 enforceTimeout ? timeout : Timeout.InfiniteTimeSpan, cancellationToken, _lifetimeCts.Token);
+        }
 
-            // 2. Validate URI and extract connection params
+        /// <summary>
+        /// Everything checked once before the first attempt, without a socket: the URI, the cleartext policy and the
+        /// request's own fields. Returns the host a connection is keyed by and dials; <paramref name="proxy"/> is the
+        /// proxy of this dispatch, or null.
+        /// </summary>
+        private static string PrepareAttempts(
+            UHttpRequest request, RequestContext context, out ProxySettings proxy)
+        {
             if (!request.Uri.IsAbsoluteUri)
             {
                 throw new UHttpException(new UHttpError(
@@ -594,11 +641,10 @@ namespace TurboHTTP.Transport
             // server name and the certificate reference identity are unchanged. A direct connection
             // dials the connect host below instead (#825).
             var host = WireHost.LookupHost(request.Uri, wireHost);
-            var port = request.Uri.Port;
-            var secure = string.Equals(scheme, "https", StringComparison.OrdinalIgnoreCase);
+            var secure = IsHttps(request);
             // #828/#832: decided per dispatch against the URI actually sent (a redirect hop re-resolves
             // the client policy; a request-level BypassList applies; a non-http:// proxy is rejected).
-            var proxy = RequestProxyResolver.ResolveForDispatch(request);
+            proxy = RequestProxyResolver.ResolveForDispatch(request);
 
             // #85: raw sockets are not covered by iOS App Transport Security or the Android
             // cleartext policy, so the policy is applied here, before any socket. The leg to an
@@ -632,52 +678,132 @@ namespace TurboHTTP.Transport
             // proxy the proxy dials the target, so the zone (local to this host) is dropped there.
             var dialHost = proxy == null ? WireHost.ConnectHost(request.Uri, host) : host;
 
-            // 3. Record transport start
             context.RecordEvent("TransportStart");
             RecordOmittedRequestTrailers(request, context);
+            return dialHost;
+        }
 
-            // 4. Dispatch. An HTTP/2 failure marked retryable (stream refused or above a GOAWAY
+        private static bool IsHttps(UHttpRequest request) =>
+            string.Equals(request.Uri.Scheme, "https", StringComparison.OrdinalIgnoreCase);
+
+        /// <summary>
+        /// Starts the first attempt. A request that can join an open HTTP/2 connection right away gets that
+        /// connection's own task, with no async layer between: <paramref name="reused"/> is the connection, and the
+        /// caller passes a failure through <see cref="EndFailedReuse"/>. Every other request, and one that has to wait
+        /// or to dial, takes <see cref="DispatchAttemptAsync"/>, which maps its own failure.
+        /// </summary>
+        private Task StartFirstAttempt(
+            UHttpRequest request,
+            IHttpHandler handler,
+            RequestContext context,
+            string dialHost,
+            ProxySettings proxy,
+            RequestDeadline deadline,
+            CancellationToken cancellationToken,
+            out Http2Connection reused)
+        {
+            var secure = IsHttps(request);
+            var allowHttp2 = secure && _http2Enabled;
+            var route = RouteKey.Direct(dialHost, request.Uri.Port);
+            reused = allowHttp2 && proxy == null ? FindReusableHttp2(route) : null;
+            if (reused == null)
+            {
+                return DispatchAttemptAsync(
+                    request, handler, context, route, secure, proxy, allowHttp2, deadline, cancellationToken);
+            }
+
+            // Direct: a caller Proxy-Authorization never goes out (#833).
+            var directRequest = ProxyConnector.PrepareDirectRequest(request);
+            context.RecordEvent("TransportH2Reuse");
+            return StartOnH2Connection(
+                reused, directRequest, inTunnel: false, handler, context, deadline.Token, cancellationToken);
+        }
+
+        /// <summary>
+        /// The connection a request may use at once, or null when it has to dial, or to wait for a dial or for the
+        /// peer's SETTINGS acknowledgment (<see cref="DispatchAttemptAsync"/> then decides again). Claims nothing.
+        /// </summary>
+        private Http2Connection FindReusableHttp2(RouteKey route)
+        {
+            if (_h2Manager.RequiresHttp11(route))
+                return null;
+
+            var connection = _h2Manager.GetIfExists(route);
+            var acknowledged = connection?.SettingsAcknowledged;
+#pragma warning disable RS0030 // Completed: Result never blocks.
+            return acknowledged != null && acknowledged.IsCompleted && acknowledged.Result ? connection : null;
+#pragma warning restore RS0030
+        }
+
+        /// <summary>
+        /// After a failure on the connection <see cref="StartFirstAttempt"/> reused: evicts it when it takes no more
+        /// streams, then maps the failure, both before the decision to repeat the request.
+        /// </summary>
+        private Exception EndFailedReuse(
+            Exception failure,
+            Http2Connection connection,
+            UHttpRequest request,
+            RequestContext context,
+            RequestDeadline deadline,
+            CancellationToken cancellationToken)
+        {
+            if (!connection.AcceptsNewStreams)
+                _h2Manager.EvictIfUnusable(connection);
+
+            return MapDispatchAttemptFailure(
+                failure,
+                request,
+                context,
+                deadline.Source,
+                cancellationToken,
+                transportDisposed: _lifetimeCts.IsCancellationRequested);
+        }
+
+        /// <summary>
+        /// True when a failed attempt is repeated: an early 417 without <c>Expect</c>, or an HTTP/2 failure
+        /// <see cref="ShouldRetryH2Request"/> allows, unless the transport was disposed.
+        /// </summary>
+        private bool CanRepeat(Exception failure, UHttpRequest request, int h2Attempt, RequestDeadline deadline) =>
+            failure is ExpectationFailedRetrySignal ||
+            (Volatile.Read(ref _disposed) == 0 &&
+             ShouldRetryH2Request(FindH2Retryable(failure), request, h2Attempt, deadline.Token));
+
+        /// <summary>
+        /// Repeats a request whose first attempt ended with <paramref name="failure"/>, for which
+        /// <see cref="CanRepeat"/> returned true.
+        /// </summary>
+        private async Task RepeatAttemptsAsync(
+            Exception failure,
+            UHttpRequest request,
+            IHttpHandler handler,
+            RequestContext context,
+            string dialHost,
+            ProxySettings proxy,
+            RequestDeadline deadline,
+            CancellationToken cancellationToken)
+        {
+            // An HTTP/2 failure marked retryable (stream refused or above a GOAWAY
             // last-stream-id, or the connection failed before the response started) is replayed on a
             // fresh attempt, bounded, within the same timeout; after HTTP_1_1_REQUIRED (RFC 9113 Section 7,
             // #707) that attempt and any later one use HTTP/1.1 only. An early 417 to a replayable request is
             // repeated once without Expect (RFC 9110 Section 10.1.1; HTTP/1.1 #214, HTTP/2 #391): the copy
             // has no Expect header, so it cannot raise the signal again. One filtered clause, not two:
             // IL2CPP nests the clauses of a filtered try (#320).
-            var dispatchRequest = request;
-            int h2Attempt = 0;
+            var secure = IsHttps(request);
             bool allowHttp2 = secure && _http2Enabled;
+            int h2Attempt = 0;
             while (true)
             {
-                try
+                if (failure is ExpectationFailedRetrySignal)
                 {
-                    await DispatchAttemptAsync(
-                            dispatchRequest,
-                            handler,
-                            context,
-                            RouteKey.Direct(dialHost, port),
-                            secure,
-                            proxy,
-                            allowHttp2,
-                            deadline,
-                            cancellationToken)
-                        .ConfigureAwait(false);
-                    return;
+                    // Dispatch input only, like the injected copy (#667): context.Request stays the
+                    // caller's request.
+                    context.RecordEvent("TransportExpectationFailedRetry");
+                    request = request.CreateDerived().WithExpectContinue(false);
                 }
-                catch (Exception ex) when (
-                    ex is ExpectationFailedRetrySignal ||
-                    (Volatile.Read(ref _disposed) == 0 &&
-                     ShouldRetryH2Request(FindH2Retryable(ex), dispatchRequest, h2Attempt, deadline.Token)))
+                else
                 {
-                    if (ex is ExpectationFailedRetrySignal)
-                    {
-                        // Dispatch input only, like the injected copy (#667): context.Request stays the
-                        // caller's request.
-                        context.RecordEvent("TransportExpectationFailedRetry");
-                        dispatchRequest = dispatchRequest.CreateDerived().WithExpectContinue(false);
-                        continue;
-                    }
-
-                    var h2Failure = FindH2Retryable(ex);
+                    var h2Failure = FindH2Retryable(failure);
                     if (h2Failure.Http11Required)
                         allowHttp2 = false;
                     context.RecordEvent(h2Failure.Http11Required
@@ -686,6 +812,26 @@ namespace TurboHTTP.Transport
                             ? "TransportH2RetryUnprocessed"
                             : "TransportH2StaleRetry");
                     h2Attempt++;
+                }
+
+                try
+                {
+                    await DispatchAttemptAsync(
+                            request,
+                            handler,
+                            context,
+                            RouteKey.Direct(dialHost, request.Uri.Port),
+                            secure,
+                            proxy,
+                            allowHttp2,
+                            deadline,
+                            cancellationToken)
+                        .ConfigureAwait(false);
+                    return;
+                }
+                catch (Exception ex) when (CanRepeat(ex, request, h2Attempt, deadline))
+                {
+                    failure = ex;
                 }
             }
         }
@@ -1284,7 +1430,7 @@ namespace TurboHTTP.Transport
                 return;
             }
             // Only for the connection this request dialed: on another request's connection a failure follows the
-            // normal retry rules (DispatchCoreAsync).
+            // normal retry rules (DispatchAsync).
             catch (Exception ex) when (
                 connection.HandshakeFailure != null &&
                 connection.RunsOver(dialedStream) &&
@@ -1674,7 +1820,7 @@ namespace TurboHTTP.Transport
             {
                 // RFC 9110 Section 10.1.1 (#214): the 417 never reaches the handler. The head and its
                 // unread body go with this lease, which the caller destroys (KeepAlive is false, the
-                // body was never sent); DispatchCoreAsync repeats the request without Expect.
+                // body was never sent); DispatchAsync repeats the request without Expect.
                 throw new ExpectationFailedRetrySignal();
             }
 

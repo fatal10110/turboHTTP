@@ -334,7 +334,7 @@ namespace TurboHTTP.Testing
             context.SetState(TransportBehaviorFlags.SelfDrainsResponseBody, true);
             var safeHandler = HandlerCallbackSafetyWrapper.Wrap(handler, context);
 
-            // #1074: the request deadline, as the real transport enforces it (RawSocketTransport.DispatchCoreAsync).
+            // #1074: the request deadline, as the real transport enforces it (RawSocketTransport.DispatchAsync).
             var deadline = new DispatchDeadline(request, context, cancellationToken);
             try
             {
