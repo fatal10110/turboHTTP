@@ -157,15 +157,23 @@ jobs:
   # UnityEditor or UnityTest, compiled into a plain .NET 8 test assembly against the shadow-built
   # DLLs and run with dotnet test (ExternalNetwork excluded). Exclusions are commented in
   # Tools~/unit-tests (TurboHTTP.UnitTests.csproj, excluded-tests.txt). Unity is not needed.
-  # Two jobs: the HTTP/2 transport tests take about half of the time; `rest` is everything else, plus one more
-  # run of the socket tests alone with the mobile default of AllowCleartext (#1917).
+  # Three parallel jobs: `http2` is the HTTP/2 transport tests, `rest` is everything else, and `mobile-cleartext`
+  # runs the socket tests once more with the mobile default of AllowCleartext (#1917): iOS and Android players refuse
+  # http:// and ws:// by default, so a test that forgets the opt-in fails there.
   unit:
+    name: unit (${{ matrix.shard }})
     runs-on: ubuntu-latest
     timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        shard: [http2, rest]
+        include:
+          - shard: http2
+            args: --shard http2
+          - shard: rest
+            args: --shard rest
+          - shard: mobile-cleartext
+            args: --mobile-cleartext
     steps:
       - uses: actions/checkout@v7
         with:
@@ -192,14 +200,7 @@ jobs:
           key: nuget-unit-${{ hashFiles('Tools~/ci/Shadow.props', 'Tools~/unit-tests/**/*.csproj') }}
 
       - name: Unity-free NUnit tests
-        env:
-          SHARD: ${{ matrix.shard }}
-        run: '"Tools~/unit-tests/run.sh" --shard "$SHARD"'
-
-      # iOS and Android players refuse http:// and ws:// by default: a test that forgets AllowCleartext fails here.
-      - name: Socket tests with the mobile cleartext default
-        if: matrix.shard == 'rest'
-        run: '"Tools~/unit-tests/run.sh" --mobile-cleartext'
+        run: '"Tools~/unit-tests/run.sh" ${{ matrix.args }}'
 
       - uses: actions/upload-artifact@v7
         if: failure()
