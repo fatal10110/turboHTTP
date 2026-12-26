@@ -29,6 +29,8 @@
     <!-- The editor variant of the shadow build (shadow_build.py COMMON_DEFINES, VARIANTS["editor"], OPT_IN_DEFINES, UNITY_INCLUDE_TESTS). -->
     <DefineConstants>$(DefineConstants);UNITY_EDITOR;UNITY_EDITOR_64;DEBUG;ENABLE_MONO;UNITY_INCLUDE_TESTS;UNITY_2021_3_OR_NEWER;UNITY_2022_1_OR_NEWER;UNITY_2022_3_OR_NEWER;UNITY_2022_3;UNITY_2022;TURBOHTTP_BOUNCYCASTLE;TURBOHTTP_BACKGROUND_NETWORKING</DefineConstants>
     <RepoRoot>$([System.IO.Path]::GetFullPath('$(MSBuildThisFileDirectory)../../'))</RepoRoot>
+    <!-- -p:MobileCleartext=true (run.sh, the mobile-cleartext shard, #1917): the DLLs whose AllowCleartext default is off as on iOS and Android. -->
+    <ShadowBin Condition="'$(ShadowBin)' == '' And '$(MobileCleartext)' == 'true'">$(RepoRoot).build/shadow/editor-mobile-cleartext/bin/Debug/netstandard2.1/</ShadowBin>
     <ShadowBin Condition="'$(ShadowBin)' == ''">$(RepoRoot).build/shadow/editor/bin/Debug/netstandard2.1/</ShadowBin>
     <UnityManaged Condition="'$(UnityManaged)' == ''">$(RepoRoot).tools/unity-managed/$([System.IO.File]::ReadAllText('$(RepoRoot)Tools~/ci/unity-version').Trim())/</UnityManaged>
   </PropertyGroup>
@@ -118,6 +120,8 @@
       <!-- Tests of Samples~ code (#76). They live here, not in Tests/: Unity ignores Samples~ until a customer
            imports it, so a test assembly in the package cannot reference a sample. -->
       <Compile Include="$(MSBuildThisFileDirectory)Samples/**/*.cs" Link="Samples/%(Filename)%(Extension)" />
+      <!-- Proves that this build has the mobile default, so a run against the wrong DLLs cannot pass (#1917). -->
+      <Compile Include="$(MSBuildThisFileDirectory)MobileCleartext/**/*.cs" Condition="'$(MobileCleartext)' == 'true'" Link="MobileCleartext/%(Filename)%(Extension)" />
     </ItemGroup>
     <Message Importance="high" Text="unit: @(UnitCandidate->Count()) Tests/Runtime files selected, @(UnitEngineFile->Count()) skipped (they mention UnityEngine/UnityEditor/UnityTest), @(UnitExclude->Count()) excluded by name, @(UnitHelper->Count()) helpers included by name" />
   </Target>

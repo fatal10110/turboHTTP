@@ -6,9 +6,14 @@
 #   Tools~/unit-tests/run.sh --filter <expr>         only tests matching a dotnet test filter, e.g. 'FullyQualifiedName~CookieJar'
 #   Tools~/unit-tests/run.sh --no-shadow-build       reuse the existing .build/shadow DLLs
 #   Tools~/unit-tests/run.sh --shard http2|rest      one half of the run, as the CI jobs split it
+#   Tools~/unit-tests/run.sh --mobile-cleartext      only the socket tests, with the mobile default of AllowCleartext
 #
 # Shards: http2 is the HTTP/2 transport namespace (about half of the test time); rest is its exact complement plus
 # the shipped-build project, so a new test always runs in one of the two.
+#
+# --mobile-cleartext (#1917): iOS and Android players refuse http:// and ws:// unless the caller opts in. This run links
+# the editor-mobile-cleartext shadow variant, which has that default, so a test that forgets the opt-in fails here
+# instead of on a device. It takes the tests socket_tests.py selects, minus excluded-mobile-cleartext.txt.
 #
 # Two projects run. TurboHTTP.UnitTests.csproj: the selected tests, against the package as a test build compiles it
 # (UNITY_INCLUDE_TESTS). Shipped/TurboHTTP.ShippedBuildTests.csproj: the few tests that hold only for the package as
@@ -26,12 +31,14 @@ cd "$(dirname "$0")/../.."
 filter="TestCategory!=ExternalNetwork"
 shadow=1
 shard=""
+mobile=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --filter) filter="($2)&$filter"; shift 2 || { echo "run.sh: --filter takes an expression" >&2; exit 2; } ;;
     --no-shadow-build) shadow=0; shift ;;
     --shard) shard="${2:-}"; shift 2 || { echo "run.sh: --shard takes http2 or rest" >&2; exit 2; } ;;
-    *) echo "usage: $0 [--filter <expr>] [--no-shadow-build] [--shard http2|rest]" >&2; exit 2 ;;
+    --mobile-cleartext) mobile=1; shift ;;
+    *) echo "usage: $0 [--filter <expr>] [--no-shadow-build] [--shard http2|rest | --mobile-cleartext]" >&2; exit 2 ;;
   esac
 done
 http2_tests="TurboHTTP.Tests.Transport.Http2."
@@ -43,6 +50,20 @@ case "$shard" in
   rest) filter="$filter&FullyQualifiedName!~$http2_tests" ;;
   *) echo "run.sh: --shard takes http2 or rest" >&2; exit 2 ;;
 esac
+variant=editor
+flavor=()
+if [ "$mobile" = 1 ]; then
+  if [ -n "$shard" ]; then echo "run.sh: --mobile-cleartext and --shard exclude each other" >&2; exit 2; fi
+  shipped=0
+  variant=editor-mobile-cleartext
+  flavor=(-p:MobileCleartext=true)
+  sockets="$(python3 "Tools~/unit-tests/socket_tests.py")"
+  filter="($sockets)&$filter"
+  while IFS= read -r line; do
+    case "$line" in ''|'#'*) continue ;; esac
+    filter="$filter&FullyQualifiedName!~$line"
+  done < "Tools~/unit-tests/excluded-mobile-cleartext.txt"
+fi
 if [ "$shipped" = 1 ]; then projects+=("Tools~/unit-tests/Shipped/TurboHTTP.ShippedBuildTests.csproj"); fi
 
 while IFS= read -r line; do
@@ -55,8 +76,8 @@ command -v dotnet >/dev/null || { echo "run.sh: dotnet not found" >&2; exit 3; }
 if [ -z "${UNITY_DLLS:-}${UNITY_PATH:-}" ] && [ ! -f ".tools/unity-managed/$(cat Tools~/ci/unity-version)/UnityEngine.dll" ]; then
   "Tools~/ci/fetch-unity-dlls.sh" >/dev/null
 fi
-if [ "$shadow" = 1 ] || [ ! -f .build/shadow/editor/bin/Debug/netstandard2.1/TurboHTTP.Transport.dll ]; then
-  python3 "Tools~/ci/shadow_build.py" --variant editor --no-tests --test-define
+if [ "$shadow" = 1 ] || [ ! -f ".build/shadow/$variant/bin/Debug/netstandard2.1/TurboHTTP.Transport.dll" ]; then
+  python3 "Tools~/ci/shadow_build.py" --variant "$variant" --no-tests --test-define
 fi
 if [ "$shipped" = 1 ] && { [ "$shadow" = 1 ] || [ ! -f .build/shadow/android-release/bin/Debug/netstandard2.1/TurboHTTP.Transport.dll ]; }; then
   python3 "Tools~/ci/shadow_build.py" --variant android-release --no-tests
@@ -74,11 +95,12 @@ fi
 # ${a[@]+...}: an empty array under set -u is an error in bash 3.2 (macOS).
 status=0
 for csproj in "${projects[@]}"; do
-  dotnet build "$csproj" -c Release -nologo -v m -clp:NoSummary ${unity_managed[@]+"${unity_managed[@]}"}
+  dotnet build "$csproj" -c Release -nologo -v m -clp:NoSummary ${flavor[@]+"${flavor[@]}"} ${unity_managed[@]+"${unity_managed[@]}"}
   trx=unit.trx
+  if [ "$mobile" = 1 ]; then trx=unit-mobile-cleartext.trx; fi
   case "$csproj" in */Shipped/*) trx=unit-shipped.trx ;; esac
   # --blame-hang-timeout turns a hung test into a failure with a dump instead of a job timeout.
-  dotnet test "$csproj" -c Release --no-build -nologo --filter "$filter" \
+  dotnet test "$csproj" -c Release --no-build -nologo ${flavor[@]+"${flavor[@]}"} --filter "$filter" \
     --blame-hang-timeout 5m --logger "trx;LogFileName=$trx" --logger "console;verbosity=minimal" \
     --results-directory "$results" || status=1
 done
