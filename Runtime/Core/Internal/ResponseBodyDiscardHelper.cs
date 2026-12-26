@@ -107,7 +107,7 @@ namespace TurboHTTP.Core.Internal
 
         // An abort that throws is the body's own failure: it must not reach the caller, replace the caller's
         // cancellation or skip the dispose that follows.
-        private static void AbortQuietly(IResponseBodySource body)
+        internal static void AbortQuietly(IResponseBodySource body)
         {
             try
             {
