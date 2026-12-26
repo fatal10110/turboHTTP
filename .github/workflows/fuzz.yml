@@ -98,7 +98,8 @@ jobs:
           dotnet tool install --global SharpFuzz.CommandLine --version "$SHARPFUZZ_VERSION"
           mkdir -p "$RUNNER_TEMP/libfuzzer-dotnet"
           cd "$RUNNER_TEMP/libfuzzer-dotnet"
-          curl -sSfL -o libfuzzer-dotnet.cc \
+          # A transient 5xx or a connection failure is retried; a lasting one still fails the step (#1963).
+          curl -sSfL --retry 5 --retry-all-errors -o libfuzzer-dotnet.cc \
             "https://raw.githubusercontent.com/Metalnem/libfuzzer-dotnet/$LIBFUZZER_DOTNET_COMMIT/libfuzzer-dotnet.cc"
           echo "$LIBFUZZER_DOTNET_SHA256  libfuzzer-dotnet.cc" | sha256sum -c -
           clang -O2 -fsanitize=fuzzer libfuzzer-dotnet.cc -o libfuzzer-dotnet
