@@ -233,17 +233,15 @@ namespace TurboHTTP.Tests.Mobile
             {
                 callerThreads.Add(Environment.CurrentManagedThreadId);
                 Assert.IsTrue(plugin.EnsureInitialized());
-                Assert.IsTrue(plugin.BeginGuard("scope", 1000));
-                plugin.EndGuard("scope");
                 Assert.IsFalse(plugin.EnqueueDeferredWork("work"));
                 plugin.CancelDeferredWork("work");
             });
             jniThread.Dispose();
 
             var calls = inner.Calls.ToArray();
-            Assert.AreEqual(10, calls.Length);
+            Assert.AreEqual(4, calls.Count(c => c.Call != "init"));
             CollectionAssert.AreEquivalent(
-                new[] { "init", "begin:scope:1000", "end:scope", "enqueue:work", "cancel:work" },
+                new[] { "init", "enqueue:work", "cancel:work" },
                 calls.Select(c => c.Call).Distinct().ToArray());
             int worker = calls.Select(c => c.Thread).Distinct().Single();
             CollectionAssert.DoesNotContain(callerThreads, worker);
@@ -408,11 +406,6 @@ namespace TurboHTTP.Tests.Mobile
             public ConcurrentQueue<(string Call, int Thread)> Calls { get; } = new ConcurrentQueue<(string, int)>();
 
             public bool EnsureInitialized() => Record("init", true);
-
-            public bool BeginGuard(string scopeId, int graceMilliseconds) =>
-                Record("begin:" + scopeId + ":" + graceMilliseconds, true);
-
-            public void EndGuard(string scopeId) => Record("end:" + scopeId, true);
 
             public bool EnqueueDeferredWork(string dedupeKey) => Record("enqueue:" + dedupeKey, false);
 

@@ -3,9 +3,10 @@ namespace TurboHTTP.Unity.Mobile.Android
 {
     /// <summary>
     /// Calls the bridge needs from <c>com.turbohttp.background.TurboHttpBackgroundPlugin</c>. Every
-    /// method is synchronous: it returns once the plugin has handled the call. Implemented over JNI by
-    /// <see cref="AndroidBackgroundPluginJni"/> (run through <see cref="AndroidBackgroundPluginOnJniThread"/>),
-    /// and by fakes in tests.
+    /// method is synchronous: it returns once the plugin has handled the call. A request needs only
+    /// <see cref="EnsureInitialized"/>, which makes no JNI call after its first success (#983).
+    /// Implemented over JNI by <see cref="AndroidBackgroundPluginJni"/> (run through
+    /// <see cref="AndroidBackgroundPluginOnJniThread"/>), and by fakes in tests.
     /// </summary>
     internal interface IAndroidBackgroundPlugin
     {
@@ -15,10 +16,6 @@ namespace TurboHTTP.Unity.Mobile.Android
         /// processes left behind (#940).
         /// </summary>
         bool EnsureInitialized();
-
-        bool BeginGuard(string scopeId, int graceMilliseconds);
-
-        void EndGuard(string scopeId);
 
         bool EnqueueDeferredWork(string dedupeKey);
 
@@ -35,22 +32,31 @@ namespace TurboHTTP.Unity.Mobile.Android
         private readonly IAndroidBackgroundPlugin _inner;
         private readonly AndroidJniThread _jni;
 
+        // 0 until the inner plugin reported success, then 1 for good; accessed with Volatile.
+        private int _initialized;
+
         internal AndroidBackgroundPluginOnJniThread(IAndroidBackgroundPlugin inner, AndroidJniThread jni)
         {
             _inner = inner ?? throw new System.ArgumentNullException(nameof(inner));
             _jni = jni ?? throw new System.ArgumentNullException(nameof(jni));
         }
 
-        public bool EnsureInitialized() => _jni.Invoke(_inner.EnsureInitialized);
-
-        public bool BeginGuard(string scopeId, int graceMilliseconds) =>
-            _jni.Invoke(() => _inner.BeginGuard(scopeId, graceMilliseconds));
-
-        public void EndGuard(string scopeId) => _jni.Invoke(() =>
+        /// <summary>
+        /// Checked before the hand-off, so only calls made before the first success reach the JNI
+        /// thread (#983). A failure is not cached. Callers that race the first success may each hand
+        /// off once; the inner plugin initializes once.
+        /// </summary>
+        public bool EnsureInitialized()
         {
-            _inner.EndGuard(scopeId);
+            if (System.Threading.Volatile.Read(ref _initialized) != 0)
+                return true;
+
+            if (!_jni.Invoke(_inner.EnsureInitialized))
+                return false;
+
+            System.Threading.Volatile.Write(ref _initialized, 1);
             return true;
-        });
+        }
 
         public bool EnqueueDeferredWork(string dedupeKey) =>
             _jni.Invoke(() => _inner.EnqueueDeferredWork(dedupeKey));
@@ -115,19 +121,6 @@ namespace TurboHTTP.Unity.Mobile.Android
                 System.Threading.Volatile.Write(ref _initialized, 1);
                 return true;
             }
-        }
-
-        public bool BeginGuard(string scopeId, int graceMilliseconds)
-        {
-            using var plugin = new UnityEngine.AndroidJavaClass(_className);
-            plugin.CallStatic("beginInProcessGuard", scopeId, graceMilliseconds);
-            return true;
-        }
-
-        public void EndGuard(string scopeId)
-        {
-            using var plugin = new UnityEngine.AndroidJavaClass(_className);
-            plugin.CallStatic("endInProcessGuard", scopeId);
         }
 
         public bool EnqueueDeferredWork(string dedupeKey)

@@ -76,14 +76,6 @@ namespace TurboHTTP.Tests.Mobile
                 return Initialized;
             }
 
-            public bool BeginGuard(string scopeId, int graceMilliseconds)
-            {
-                Calls.Add("begin");
-                return true;
-            }
-
-            public void EndGuard(string scopeId) => Calls.Add("end");
-
             public bool EnqueueDeferredWork(string dedupeKey)
             {
                 Calls.Add("enqueue:" + dedupeKey);
