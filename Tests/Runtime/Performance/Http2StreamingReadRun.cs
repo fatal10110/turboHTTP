@@ -22,6 +22,8 @@ namespace TurboHTTP.Tests.Performance
         internal const int ChunkCount = 512;
 
         private const int StreamId = 1;
+        // Set explicitly, not the 1 MiB default (#406): the body then needs a WINDOW_UPDATE every 32 reads, so
+        // the measured reads include the credit path.
         private const int InitialWindowBytes = 65535;
 
         private const string TrailerName = "x-phase22a-checksum";
@@ -42,7 +44,7 @@ namespace TurboHTTP.Tests.Performance
             _request = new UHttpRequest(HttpMethod.GET, new Uri("https://phase22a.local/http2"));
             _connection = new Http2Connection(
                 Stream.Null,
-                new Http2Options(),
+                new Http2Options { InitialWindowSize = InitialWindowBytes },
                 new StreamingOptions { DefaultHttp2PerStreamReceiveBufferBytes = ChunkBytes * ChunkCount });
             _stream = new Http2Stream();
             _stream.Initialize(

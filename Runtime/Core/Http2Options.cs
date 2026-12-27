@@ -12,8 +12,9 @@ namespace TurboHTTP.Core
         // 0 = no transport cap (#147).
         internal const long DefaultMaxResponseBodySize = 0;
         internal const int DefaultMaxConcurrentStreams = 100;
-        // RFC 9113 Section 6.5.2: the protocol's initial SETTINGS_INITIAL_WINDOW_SIZE (Http2Constants.DefaultInitialWindowSize).
-        internal const int DefaultInitialWindowSize = 65535;
+        // The advertised default, 1 MiB (#406). Not Http2Constants.DefaultInitialWindowSize: that 65535 is the
+        // protocol's window until SETTINGS applies (RFC 9113 Section 6.9.2), too small for a fast download.
+        internal const int DefaultInitialWindowSize = 1024 * 1024;
         // Smallest accepted InitialWindowSize: a zero receive window never opens (#680).
         internal const int MinInitialWindowSize = 1;
         // Largest accepted InitialWindowSize: 2^31-1, the RFC 9113 Section 6.5.2 maximum (#679).
@@ -128,13 +129,26 @@ namespace TurboHTTP.Core
         /// Section 6.5.2): the receive window each response stream starts with. Must be between 1 and
         /// 2147483647 (2^31-1, the largest window RFC 9113 Sections 6.5.2 and 6.9.1 allow): the client
         /// only sends a stream WINDOW_UPDATE for body bytes it has consumed (RFC 9113 Section 6.9.1),
-        /// so a zero window would stall every response body. Defaults to 65535 (64 KB - 1).
-        /// The connection-level receive window is derived from this value: it is topped up to
+        /// so a zero window would stall every response body. Defaults to 1048576 (1 MiB).
+        /// The connection-level receive window is derived from this value: it is raised right after the
+        /// SETTINGS frame, and then topped up, to
         /// max(65535, min(<see cref="StreamingOptions.MaxConnectionBufferedBytes"/>, max(1 MiB, InitialWindowSize))),
         /// so one stream can use its whole window as long as the connection buffer allows it. The
         /// connection stops topping its window up while more than
         /// <see cref="StreamingOptions.MaxConnectionBufferedBytes"/> are buffered unread.
         /// </summary>
+        /// <remarks>
+        /// A larger window lets a download run faster on a connection with a long round trip: one stream
+        /// receives at most one window per round trip. The cost is memory for a response that is read slowly
+        /// or not at all. No buffer is allocated up front, but the client keeps what the server sends until it
+        /// is read, up to this many bytes per response (1 MiB by default). All unread responses of one connection
+        /// together keep at most <see cref="StreamingOptions.MaxConnectionBufferedBytes"/> plus one connection
+        /// window (8 MiB plus 1 MiB by default). Once they use that up, no response on the connection receives
+        /// more data until some of it is read or disposed, or until
+        /// <see cref="StreamingOptions.Http2StallTimeoutSeconds"/> aborts responses nobody reads. With the
+        /// defaults that takes about nine unread responses of 1 MiB or more. Set a smaller value (for example
+        /// 65535) to lower the memory per slow response and to let more of them share a connection.
+        /// </remarks>
         /// <exception cref="ArgumentOutOfRangeException">The value is below 1.</exception>
         public int InitialWindowSize
         {

@@ -115,8 +115,8 @@ namespace TurboHTTP.Core
         /// overflows it, and caps it at the most one stream can ever buffer:
         /// <see cref="MaxConnectionBufferedBytes"/> plus one connection window plus one frame (the
         /// connection stops granting window while it buffers more than
-        /// <see cref="MaxConnectionBufferedBytes"/>). A stream that overflows it is reset. Default 256 KiB.
-        /// Must be positive.
+        /// <see cref="MaxConnectionBufferedBytes"/>). A stream that overflows it is reset. Default 256 KiB,
+        /// which the default 1 MiB stream window raises to 1 MiB. Must be positive.
         /// </summary>
         public int DefaultHttp2PerStreamReceiveBufferBytes
         {
@@ -143,8 +143,11 @@ namespace TurboHTTP.Core
         /// HTTP/2 only: upper bound on received response data buffered unread for one connection across
         /// all its streams. While more is buffered, the connection sends no connection-level
         /// WINDOW_UPDATE, so the peer stops sending (RFC 9113 Section 6.9). It also caps the
-        /// connection-level receive window (see <see cref="Http2Options.InitialWindowSize"/>). Default
-        /// 8 MiB. Must be positive.
+        /// connection-level receive window (see <see cref="Http2Options.InitialWindowSize"/>), and one such
+        /// window may already be on its way when the bound is reached: the connection holds at most this
+        /// value plus one window. While it is exceeded, every other response of the connection waits; the
+        /// remarks of <see cref="Http2Options.InitialWindowSize"/> say when that happens and how it ends.
+        /// Default 8 MiB. Must be positive.
         /// </summary>
         public int MaxConnectionBufferedBytes
         {
@@ -159,7 +162,10 @@ namespace TurboHTTP.Core
         /// <summary>
         /// HTTP/2 only: seconds an HTTP/2 connection waits without progress before it gives up: a buffered response
         /// body the consumer stopped reading is aborted, and a frame write the peer stopped accepting
-        /// fails the whole connection with a network error. Default 60.
+        /// fails the whole connection with a network error. A body that already ended, because it was
+        /// received completely or because the server reset it, is aborted only when the unread data of the
+        /// connection exceeds <see cref="MaxConnectionBufferedBytes"/> and so holds back other responses.
+        /// Default 60.
         /// </summary>
         public int Http2StallTimeoutSeconds
         {

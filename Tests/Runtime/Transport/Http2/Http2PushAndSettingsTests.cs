@@ -56,7 +56,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                         Payload = Array.Empty<byte>(),
                         Length = 0
                     }, cts.Token);
-                    await serverCodec.ReadFrameAsync(16384, cts.Token); // the client's SETTINGS ACK
+                    await serverCodec.ReadClientSettingsAckAsync(cts.Token);
                     return parsed;
                 }, cts.Token);
 
@@ -117,7 +117,9 @@ namespace TurboHTTP.Tests.Transport.Http2
             {
                 using var cts = new CancellationTokenSource(10000);
                 var (conn, serverStream, _) = await CreateInitializedConnectionAsync(
-                    cts.Token, new Http2Options { EnablePush = true });
+                    cts.Token,
+                    new Http2Options { EnablePush = true },
+                    new StreamingOptions { MaxConnectionBufferedBytes = 65535 }); // keeps the window at 65535 (#406)
                 var serverCodec = new Http2FrameCodec(serverStream);
                 using var serverEncoder = new HpackEncoder();
 
@@ -270,7 +272,7 @@ namespace TurboHTTP.Tests.Transport.Http2
             var options = new Http2Options();
             var ex = Assert.Throws<ArgumentOutOfRangeException>(() => options.InitialWindowSize = value);
             StringAssert.Contains("Must be between 1 and 2147483647", ex.Message);
-            Assert.AreEqual(65535, options.InitialWindowSize, "A rejected value leaves the option unchanged");
+            Assert.AreEqual(Http2Options.DefaultInitialWindowSize, options.InitialWindowSize, "A rejected value leaves the option unchanged");
         }
 
         [Test]

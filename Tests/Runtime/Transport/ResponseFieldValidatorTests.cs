@@ -254,7 +254,7 @@ namespace TurboHTTP.Tests.Transport
                 Payload = Array.Empty<byte>(),
                 Length = 0
             }, ct);
-            await codec.ReadFrameAsync(16384, ct);
+            await codec.ReadClientSettingsAckAsync(ct);
         }
 
         private static Task WriteHeadersAsync(

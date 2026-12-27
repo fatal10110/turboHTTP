@@ -1,13 +1,19 @@
 #!/usr/bin/env python3
-"""Prints the dotnet test filter for the tests that use a real socket (run.sh --mobile-cleartext, #1917).
+"""Selects the tests that use a real socket, for the build of run.sh --mobile-cleartext (#1917).
 
 A file counts when it opens a socket itself, names a shared helper that does (a loopback server, or a wrapper of
 one), derives from a fixture that does, or reaches the cleartext policy without a server (REACHES_POLICY). Every
-test of its fixture is selected: the clause is the fixture name without its end, so it also covers TestFixture
-arguments and nested fixtures. No list to maintain: a new test file is picked up from its text, like the selection
-in TurboHTTP.UnitTests.csproj.
+test of its fixture runs, so the other files of a partial fixture count too. No list to maintain: a new test file is
+picked up from its text, like the selection in TurboHTTP.UnitTests.csproj.
 
-Usage: socket_tests.py [--files] [root ...]     (default roots: Tests/Runtime and Tools~/unit-tests)
+The build compiles those files and the helpers they need: every file without tests (an extension method is not
+found by name), and any file whose type a compiled file names. A test file compiled only for such a type does not
+run: its fixtures are printed for run.sh to leave out. The selection is made at compile time because a filter with a
+clause per fixture cost NUnit3TestAdapter a minute before the first test (#1981).
+
+Usage: socket_tests.py [--files | --build LIST] [root ...]     (default roots: Tests/Runtime and Tools~/unit-tests)
+  --files       prints the files whose tests run (the default)
+  --build LIST  writes the files to compile to LIST and prints the fixtures among them that must not run
 """
 import os
 import re
@@ -60,20 +66,58 @@ def select(files):
     return selected | {p for p, (code, _, _) in files.items() if REACHES_POLICY.search(code)}
 
 
-def test_filter(files, selected):
-    fixtures = {(files[p][1] + "." if files[p][1] else "") + t
-                for p in selected if HAS_TESTS.search(files[p][0])
-                for t in files[p][2]}
-    return "|".join("FullyQualifiedName~" + f for f in sorted(fixtures))
+def declared(files, path):
+    """The full names of the top-level types of a file."""
+    _, space, types = files[path]
+    return {(space + "." if space else "") + t for t in types}
+
+
+def fixtures(files, paths):
+    """The full names of the types of the files in paths that hold tests."""
+    return {name for p in paths if HAS_TESTS.search(files[p][0]) for name in declared(files, p)}
+
+
+def plan(files):
+    """(the files whose tests run, the files to compile, the names run.sh leaves out with FullyQualifiedName!~)."""
+    selected = select(files)
+    wanted = fixtures(files, selected)
+    run = selected | {p for p in files if declared(files, p) & wanted}  # the other parts of a partial fixture
+    # Every helper file, except the helper parts of a fixture: those come with their fixture, when something names it.
+    every_fixture = fixtures(files, files)
+    compiled = run | {p for p, (code, _, _) in files.items()
+                      if not HAS_TESTS.search(code) and not declared(files, p) & every_fixture}
+    words = {p: set(re.findall(r"\w+", code)) for p, (code, _, _) in files.items()}
+    while True:
+        named = set().union(*(words[p] for p in compiled))
+        more = {p for p, (_, _, types) in files.items() if p not in compiled and not named.isdisjoint(types)}
+        if not more:
+            break
+        compiled |= more
+    # !~ matches a part of the name: where a left-out name starts a wanted one (Foo, FooTests), end it with the dot.
+    skipped = sorted(name + "." if any(w.startswith(name) for w in wanted) else name
+                     for name in fixtures(files, compiled) - wanted)
+    return run, compiled, skipped
+
+
+def relative(paths):
+    return "".join(sorted(os.path.relpath(p, ROOT).replace(os.sep, "/") + "\n" for p in paths))
 
 
 def main(argv):
-    files = load([a for a in argv if a != "--files"] or ROOTS)
-    selected = select(files)
-    clauses = test_filter(files, selected)
-    if not clauses:
+    build = None
+    if argv[:1] == ["--build"] and len(argv) > 1:
+        build, argv = argv[1], argv[2:]
+    elif argv[:1] == ["--files"]:
+        argv = argv[1:]
+    run, compiled, skipped = plan(load(argv or ROOTS))
+    if not run:
         sys.exit("socket_tests.py: no test uses a socket; the selection is broken")
-    print("\n".join(sorted(os.path.relpath(p, ROOT) for p in selected)) if "--files" in argv else clauses)
+    if build is None:
+        sys.stdout.write(relative(run))
+        return
+    with open(build, "w", encoding="utf-8") as f:
+        f.write(relative(compiled))
+    print("\n".join(skipped))
 
 
 if __name__ == "__main__":

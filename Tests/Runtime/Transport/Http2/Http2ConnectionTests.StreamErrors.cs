@@ -286,9 +286,9 @@ namespace TurboHTTP.Tests.Transport.Http2
                 var completeChunk = typeof(Http2ExchangeBody).GetMethod(
                     "CompleteDetachedChunk", BindingFlags.Instance | BindingFlags.NonPublic);
                 Assert.IsNotNull(completeChunk);
-                // Above the WINDOW_UPDATE threshold (half the 65535-byte window), so it is only held back by the lease.
+                // Above the WINDOW_UPDATE threshold (half the default 1 MiB window), so it is only held back by the lease.
                 completeChunk.Invoke(
-                    stream.Body, new object[] { new Http2ResponseBodyChunk { FlowControlledLength = 40000 } });
+                    stream.Body, new object[] { new Http2ResponseBodyChunk { FlowControlledLength = 600000 } });
 
                 Assert.AreEqual(windowBefore, stream.RecvWindowSize, "the re-rented stream was credited");
 

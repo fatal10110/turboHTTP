@@ -123,7 +123,11 @@ namespace TurboHTTP.Tests.Transport.Http2
             AssertAsync.Run(async () =>
             {
                 using var cts = new CancellationTokenSource(15000);
-                var (conn, serverStream, _) = await CreateInitializedConnectionAsync(cts.Token);
+                // Both windows start at 65535, and the connection's is not raised at the handshake (#406).
+                var (conn, serverStream, _) = await CreateInitializedConnectionAsync(
+                    cts.Token,
+                    new Http2Options { InitialWindowSize = 65535 },
+                    new StreamingOptions { MaxConnectionBufferedBytes = 65535 });
                 var serverCodec = new Http2FrameCodec(serverStream);
 
                 var request = new UHttpRequest(HttpMethod.GET, new Uri("https://test.example.com/flow"));
