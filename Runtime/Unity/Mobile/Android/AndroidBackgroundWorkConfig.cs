@@ -15,10 +15,10 @@ namespace TurboHTTP.Unity.Mobile.Android
         public string PluginClassName { get; set; } = "com.turbohttp.background.TurboHttpBackgroundPlugin";
 
         /// <summary>
-        /// Grace period in milliseconds passed to the plugin with each request's in-process guard. Default 2000. The
-        /// bundled plugin only records it: it ends no guard and extends no background time.
-        /// <see cref="BackgroundBudgetMilliseconds"/> sets when a paused app's requests expire.
+        /// Obsolete: it has no effect and will be removed in a future breaking release. The plugin no longer keeps a
+        /// guard per request. <see cref="BackgroundBudgetMilliseconds"/> sets when a paused app's requests expire.
         /// </summary>
+        [Obsolete("Has no effect: the Android plugin keeps no guard per request. Use BackgroundBudgetMilliseconds to set when a paused app's requests expire, and remove the assignment; the property will be removed in a future breaking release.")]
         public int GuardGraceMilliseconds { get; set; } = 2000;
 
         /// <summary>
@@ -47,6 +47,7 @@ namespace TurboHTTP.Unity.Mobile.Android
         /// <summary>Returns an independent copy of this configuration.</summary>
         public AndroidBackgroundWorkConfig Clone()
         {
+#pragma warning disable CS0618 // a clone keeps every property, the obsolete one included (#983)
             return new AndroidBackgroundWorkConfig
             {
                 PluginClassName = PluginClassName,
@@ -55,6 +56,7 @@ namespace TurboHTTP.Unity.Mobile.Android
                 MaxQueuedRequests = MaxQueuedRequests,
                 BackgroundBudgetMilliseconds = BackgroundBudgetMilliseconds
             };
+#pragma warning restore CS0618
         }
     }
 }

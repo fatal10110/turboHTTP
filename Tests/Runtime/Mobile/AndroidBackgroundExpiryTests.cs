@@ -61,7 +61,7 @@ namespace TurboHTTP.Tests.Mobile
                 Assert.AreEqual(1, interceptor.Queued);
                 Assert.AreEqual(1, interceptor.Expired);
                 CollectionAssert.Contains(plugin.Calls, "enqueue:" + BackgroundNetworkingInterceptor.ComputeDefaultReplayDedupeKey(HttpMethod.GET, new Uri("https://example.test/expire")));
-                CollectionAssert.Contains(plugin.Calls, "end");
+                Assert.IsFalse(signal.HasListeners, "the expired scope was released");
             });
         }
 
@@ -285,6 +285,8 @@ namespace TurboHTTP.Tests.Mobile
 
             public event Action ExpiryChanged;
 
+            public bool HasListeners => ExpiryChanged != null;
+
             public void SetExpired(bool expired)
             {
                 _expired = expired;
@@ -302,17 +304,6 @@ namespace TurboHTTP.Tests.Mobile
             {
                 Record("init");
                 return true;
-            }
-
-            public bool BeginGuard(string scopeId, int graceMilliseconds)
-            {
-                Record("begin");
-                return true;
-            }
-
-            public void EndGuard(string scopeId)
-            {
-                Record("end");
             }
 
             public bool EnqueueDeferredWork(string dedupeKey)
