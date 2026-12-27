@@ -245,19 +245,17 @@ namespace TurboHTTP.Tests.Integration
 
         /// <summary>
         /// BouncyCastle: HTTP/2, no fallback. SslStream: HTTP/2 where the runtime has ALPN, else the asserted
-        /// HTTP/1.1 fallback. RawSocketTransport opens an HTTP/2 connection only on ALPN h2, and that connection
-        /// never returns to the idle pool, so the pool reports the ALPN result only of HTTP/1.1 connections.
+        /// HTTP/1.1 fallback.
         /// </summary>
         private static void AssertProtocol(TlsBackend backend, TcpConnectionPool pool, RawSocketTransport transport, Server server)
         {
-            var provider = TlsProviderSelector.GetProvider(backend);
-            bool usedHttp2 = transport.HasHttp2Connection(server.Host, server.Port);
-            string idleAlpn = pool.TryGetNegotiatedAlpnProtocol(server.Host, out var alpn) ? alpn : null;
+            var (provider, alpn, usedHttp2) =
+                AlpnAssert.ConnectionTo(transport, pool, backend, server.Host, server.Port);
 
             if (backend == TlsBackend.BouncyCastle)
-                AlpnAssert.RequireHttp2(provider, usedHttp2, idleAlpn, server.Host);
+                AlpnAssert.RequireHttp2(provider, usedHttp2, alpn, server.Host);
             else
-                AlpnAssert.UsedHttp2(provider, usedHttp2 ? "h2" : idleAlpn, usedHttp2, server.Host);
+                AlpnAssert.UsedHttp2(provider, alpn, usedHttp2, server.Host);
         }
 
         private Server RequireServer(TlsBackend backend)

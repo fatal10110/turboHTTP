@@ -2,6 +2,9 @@ using System;
 using System.IO;
 using System.Net.Security;
 using NUnit.Framework;
+using TurboHTTP.Core;
+using TurboHTTP.Transport;
+using TurboHTTP.Transport.Tcp;
 using TurboHTTP.Transport.Tls;
 
 namespace TurboHTTP.Tests.Transport.Tls
@@ -96,6 +99,32 @@ namespace TurboHTTP.Tests.Transport.Tls
                 $"{provider.ProviderName} can negotiate ALPN and {host} serves h2, but the connection selected " +
                 $"{negotiatedAlpn ?? "nothing"}: the ALPN offer was dropped.");
             Assert.IsTrue(usedHttp2, "ALPN selected h2 but the request did not run on an HTTP/2 connection.");
+        }
+
+        /// <summary>
+        /// The TLS provider and the ALPN result of the connection <paramref name="transport"/> used for the origin.
+        /// An HTTP/1.1 connection is back in <paramref name="pool"/> after its exchange, which reports both. An HTTP/2
+        /// connection never returns there (#1996). It exists only when ALPN selected <c>h2</c> (RFC 9113 section 3.2),
+        /// and nothing records its provider: this returns the one <paramref name="backend"/> selects (#34), and fails
+        /// where that one has no ALPN.
+        /// </summary>
+        public static (ITlsProvider Provider, string NegotiatedAlpn, bool UsedHttp2) ConnectionTo(
+            RawSocketTransport transport, TcpConnectionPool pool, TlsBackend backend, string host, int port)
+        {
+            if (transport.HasHttp2Connection(host, port))
+            {
+                // Without ALPN in the selected provider, another one made this connection: a silent switch (#34).
+                var selected = TlsProviderSelector.GetProvider(backend);
+                Assert.IsTrue(CanNegotiate(selected),
+                    $"HTTP/2 to {host}, but {selected.ProviderName}, the provider of {backend}, cannot negotiate ALPN here.");
+                return (selected, "h2", true);
+            }
+
+            Assert.IsTrue(pool.TryGetTlsProviderName(host, out var providerName) && providerName != null,
+                "no HTTP/2 connection and no pooled HTTP/1.1 connection to " + host);
+            var provider = TlsProviderSelector.GetProvider(
+                providerName == "BouncyCastle" ? TlsBackend.BouncyCastle : TlsBackend.SslStream);
+            return (provider, pool.TryGetNegotiatedAlpnProtocol(host, out var alpn) ? alpn : null, false);
         }
 
         /// <summary>

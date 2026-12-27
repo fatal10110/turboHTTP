@@ -30,9 +30,13 @@ namespace TurboHTTP.Tests.Performance
         private const int DecompressionChunkBytes = 4096;
         private const int MeasurementRounds = 5;
 
+        // A field built from another static field stands below it in the same file: the order across the files of a
+        // partial class is the compiler's file order, which differs between Unity versions (#1996).
         private static readonly byte[] s_http11Payload = CreatePatternBytes(Http11ChunkBytes * Http11ChunkCount);
+        private static readonly byte[] s_http11ChunkedWire = CreateChunkedWire(s_http11Payload, Http11ChunkBytes);
         private static readonly byte[] s_decompressedPayload = CreatePatternBytes(512 * 1024);
         private static readonly byte[] s_compressedPayload = CompressGzip(s_decompressedPayload);
+        private static readonly byte[] s_deflatePayload = CompressZlib(s_decompressedPayload);
         private const int CacheStreamingBodyBytes = 2 * 1024 * 1024;
         private static readonly byte[] s_cacheStreamingPayload = CreatePatternBytes(CacheStreamingBodyBytes);
 

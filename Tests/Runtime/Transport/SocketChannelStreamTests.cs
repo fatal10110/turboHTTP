@@ -16,6 +16,13 @@ namespace TurboHTTP.Tests.Transport
     {
         private static readonly TimeSpan Guard = TimeSpan.FromSeconds(15);
 
+        // The pool counters below are process-wide (#1988).
+        [SetUp]
+        public void DrainFinalizers()
+        {
+            PoolLeakCheck.DrainFinalizers();
+        }
+
         [TestCase(false)]
         [TestCase(true)]
         public void SyncReadAndWrite_ThrowNotSupported_AndLeaveTheConnectionUsable(bool pollSelect)

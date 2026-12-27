@@ -1,5 +1,4 @@
 using System;
-using System.Linq;
 using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
@@ -9,7 +8,6 @@ using TurboHTTP.Transport;
 using TurboHTTP.WebSocket;
 using TurboHTTP.WebSocket.Transport;
 using UnityEngine;
-using UnityEngine.Scripting;
 
 namespace TurboHTTP.Tests.Transport
 {
@@ -44,19 +42,13 @@ namespace TurboHTTP.Tests.Transport
         [Test]
         public void Bootstrap_RunsAtSubsystemRegistration_AndSurvivesStripping()
         {
-            Assert.That(Bootstrap, Is.Not.Null, "TurboHttpBootstrap.RegisterDefaultTransports");
-
-            var hook = Bootstrap.GetCustomAttribute<RuntimeInitializeOnLoadMethodAttribute>();
-            Assert.That(hook, Is.Not.Null, "[RuntimeInitializeOnLoadMethod] on the bootstrap");
-            Assert.That(hook.loadType, Is.EqualTo(RuntimeInitializeLoadType.SubsystemRegistration));
-            // RuntimeInitializeOnLoadMethodAttribute derives from PreserveAttribute, so match the exact
-            // type: GetCustomAttribute<PreserveAttribute>() would throw AmbiguousMatchException (#276).
-            Assert.That(Bootstrap.GetCustomAttributes<PreserveAttribute>().Any(a => a.GetType() == typeof(PreserveAttribute)),
-                Is.True, "explicit [Preserve] on the method");
-            Assert.That(typeof(TurboHttpBootstrap).GetCustomAttribute<PreserveAttribute>(), Is.Not.Null,
-                "[Preserve] on the type");
-            Assert.That(typeof(TurboHttpBootstrap).Assembly.GetCustomAttribute<AlwaysLinkAssemblyAttribute>(),
-                Is.Not.Null, "[assembly: AlwaysLinkAssembly] so UnityLinker processes the unreferenced assembly");
+            StrippingRoots.AssertStartupHook(Bootstrap, RuntimeInitializeLoadType.SubsystemRegistration);
+            StrippingRoots.AssertPreserved(typeof(TurboHttpBootstrap));
+            StrippingRoots.AssertAlwaysLinked(typeof(TurboHttpBootstrap).Assembly);
+            // Weaker than the attributes: a runtime that runs module initializers registers the same transports without
+            // the hook. JsonBridgeRegistrationTests proves a hook of the same class.
+            PlayerStartupState.AssertDoneAtStartup(PlayerStartupState.HttpTransport, "default HTTP transport registered");
+            PlayerStartupState.AssertDoneAtStartup(PlayerStartupState.WebSocketTransport, "default WebSocket transport registered");
 #if UNITY_EDITOR
             Assert.That(Bootstrap.GetCustomAttribute<UnityEditor.InitializeOnLoadMethodAttribute>(), Is.Not.Null,
                 "[InitializeOnLoadMethod] so edit-mode code gets the defaults too");

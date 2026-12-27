@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Linq;
 using System.Net;
 using System.Reflection;
 using System.Text;
@@ -12,7 +11,6 @@ using TurboHTTP.Core;
 using TurboHTTP.JSON;
 using TurboHTTP.Testing;
 using UnityEngine;
-using UnityEngine.Scripting;
 
 namespace TurboHTTP.Tests.Core
 {
@@ -39,14 +37,10 @@ namespace TurboHTTP.Tests.Core
         {
             var method = typeof(TurboHttpBootstrap).GetMethod(
                 "RegisterJsonBridge", BindingFlags.Static | BindingFlags.NonPublic);
-            Assert.That(method, Is.Not.Null, "TurboHttpBootstrap.RegisterJsonBridge");
-
-            var hook = method.GetCustomAttribute<RuntimeInitializeOnLoadMethodAttribute>();
-            Assert.That(hook, Is.Not.Null, "[RuntimeInitializeOnLoadMethod] on the JSON registration");
-            Assert.That(hook.loadType, Is.EqualTo(RuntimeInitializeLoadType.SubsystemRegistration));
-            // RuntimeInitializeOnLoadMethodAttribute derives from PreserveAttribute: match the exact type (#276).
-            Assert.That(method.GetCustomAttributes<PreserveAttribute>().Any(a => a.GetType() == typeof(PreserveAttribute)),
-                Is.True, "explicit [Preserve]");
+            StrippingRoots.AssertStartupHook(method, RuntimeInitializeLoadType.SubsystemRegistration);
+            // Only this hook installs JsonUtilitySerializer as the default, so that shows it ran.
+            PlayerStartupState.AssertDoneAtStartup(PlayerStartupState.JsonBridge, "JSON bridge registered");
+            PlayerStartupState.AssertDoneAtStartup(PlayerStartupState.JsonUtilityDefault, "JsonUtilitySerializer installed");
 
             ProjectJsonBridge.Reset();
             Assert.That(ProjectJsonBridge.IsRegistered, Is.False);

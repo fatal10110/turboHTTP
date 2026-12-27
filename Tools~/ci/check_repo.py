@@ -45,6 +45,10 @@ Checks (all on git-tracked files):
             delay or the line above it
   logassert  no test under Tests/Runtime names LogAssert.NoUnexpectedReceived (#1721): it also fails on a [Log]
             line from another thread, such as the device runner's heartbeat; use ErrorLogRecorder
+  poolbaseline  a test class that reads ByteArrayPool.GetDiagnostics() in a file that names ActiveCount runs pending
+            finalizers first (#1988): PoolLeakCheck.DrainFinalizers (or Begin/BeginRecordingRents) in its [SetUp] or
+            earlier in the same member, or the PoolLeakCheckedFixture base. The count is process-wide and drops when a
+            finalizer abandons an array of an earlier test. Not seen: a [SetUp] behind an #if that Unity does not define
   playerdata  no test data that an IL2CPP player changes (#1514, #1906): no string literal with a lone surrogate
             (the player does not keep it; write `new string((char)0xD800, 1)`) in code that reaches a player, and no
             [TestCase]/[Values] string under Tests/ that ends in a NUL (the player drops it; move the string out of the
@@ -67,7 +71,7 @@ Checks (all on git-tracked files):
   namespace  every namespace in Runtime/ and Editor/ C# is its owning assembly's name or a child of it
             (architecture.md "Namespaces are TurboHTTP.<Module>"), except the reasoned NAMESPACE_EXCEPTIONS (#809)
 
-Usage: Tools~/ci/check_repo.py [meta|asmdef|json|unitynunit|ignores|reflect|il2cppfilter|cecilconst|playerdata|swallowedassert|delayassert|logassert|coreapi|native|docs|namespace ...]   (default: all)
+Usage: Tools~/ci/check_repo.py [meta|asmdef|json|unitynunit|ignores|reflect|il2cppfilter|cecilconst|playerdata|swallowedassert|delayassert|logassert|poolbaseline|coreapi|native|docs|namespace ...]   (default: all)
 """
 import collections
 import json
@@ -876,6 +880,71 @@ def check_log_assert(files):
     return errors
 
 
+_POOL_READ = re.compile(r"\bByteArrayPool\s*\.\s*GetDiagnostics\s*\(")
+_POOL_DRAIN = re.compile(r"\bPoolLeakCheck\s*\.\s*(?:DrainFinalizers|Begin|BeginRecordingRents)\s*\(")
+_TYPE_BODY = re.compile(r"\b(?:class|struct)\s+(\w+)(?:\s*<[^>{]*>)?(?:\s*:\s*([^{]+))?\s*\{")
+_SETUP_ATTRIBUTE = re.compile(r"\[\s*(?:\w+\s*,\s*)*SetUp\b")
+
+
+def _type_members(code, start, end):
+    """(start, end) of every member of the type body code[start:end], attributes included."""
+    found, depth, begin, i = [], 0, start, start
+    while i < end:
+        c = code[i]
+        if c in "{([":
+            depth += 1
+        elif c in "})]":
+            depth -= 1
+        # A brace ends a member, except the accessors of a property with an initializer: that one ends at its `;`.
+        if depth == 0 and (c == ";" or (c == "}" and not code[_skip_ws(code, i + 1):end].startswith("="))):
+            found.append((begin, i + 1))
+            begin = i + 1
+        i += 1
+    return found
+
+
+def undrained_pool_reads(sources):
+    """(file, line) of every ByteArrayPool.GetDiagnostics() read, in a file that names ActiveCount, that no drain of
+    pending finalizers precedes: none earlier in the same member, in a [SetUp] of the class (any of its partial files)
+    or of a base class. `sources` is a list of (file, source)."""
+    drained, bases, reads = {"PoolLeakCheckedFixture"}, collections.defaultdict(set), []
+    for f, src in sources:
+        code = _blank_cs_literals(src)
+        counts = re.search(r"\bActiveCount\b", code) is not None
+        end = 0
+        for m in _TYPE_BODY.finditer(code):
+            if m.start() < end:
+                continue  # nested: part of the outer type
+            end = _closing(code, m.end() - 1, "{", "}")
+            if end < 0:
+                break
+            name = m.group(1)
+            bases[name].update(b.strip().split(".")[-1] for b in (m.group(2) or "").split(","))
+            if not _POOL_DRAIN.search(code, m.end(), end) and not (counts and _POOL_READ.search(code, m.end(), end)):
+                continue
+            for a, b in _type_members(code, m.end(), end):
+                read = _POOL_READ.search(code, a, b) if counts else None
+                drains = _POOL_DRAIN.search(code, a, read.start() if read else b)
+                if drains and _SETUP_ATTRIBUTE.search(code, a, b):
+                    drained.add(name)
+                if read and not drains:
+                    reads.append((f, code.count("\n", 0, read.start()) + 1, name))
+
+    def is_drained(name, seen=()):
+        return name in drained or any(is_drained(b, (*seen, name)) for b in bases.get(name, ()) if b not in seen)
+
+    return [(f, line) for f, line, name in reads if not is_drained(name)]
+
+
+def check_pool_baselines(files):
+    sources = [(f, open(os.path.join(ROOT, f), encoding="utf-8-sig").read()) for f in files
+               if f.startswith("Tests/") and f.endswith(".cs") and f != "Tests/Runtime/PoolLeakCheck.cs"
+               and os.path.exists(os.path.join(ROOT, f))]
+    return [f"poolbaseline: {f}:{line}: the pool's ActiveCount is process-wide and drops when a finalizer abandons an "
+            "array of an earlier test (#1988); call PoolLeakCheck.DrainFinalizers() in [SetUp] or before this read"
+            for f, line in undrained_pool_reads(sources)]
+
+
 def check_delay_then_assert(files):
     errors = []
     for f in files:
@@ -1394,14 +1463,16 @@ def check_namespaces(files):
 
 def main():
     wanted = sys.argv[1:] or ["meta", "asmdef", "json", "unitynunit", "ignores", "reflect", "il2cppfilter", "cecilconst",
-                              "playerdata", "swallowedassert", "delayassert", "logassert", "coreapi", "native", "docs", "namespace"]
+                              "playerdata", "swallowedassert", "delayassert", "logassert", "poolbaseline", "coreapi", "native", "docs",
+                              "namespace"]
     files = tracked()
     checks = {"meta": check_meta, "asmdef": check_asmdef, "json": check_json, "unitynunit": check_unity_nunit,
               "ignores": check_ignores,
               "reflect": check_reflect, "il2cppfilter": check_il2cpp_filters,
               "cecilconst": check_cecil_consts,
               "playerdata": check_player_data,
-              "swallowedassert": check_swallowed_assertions, "delayassert": check_delay_then_assert, "logassert": check_log_assert, "coreapi": check_core_api, "native": check_native, "docs": check_docs,
+              "swallowedassert": check_swallowed_assertions, "delayassert": check_delay_then_assert, "logassert": check_log_assert,
+              "poolbaseline": check_pool_baselines, "coreapi": check_core_api, "native": check_native, "docs": check_docs,
               "namespace": check_namespaces}
     errors = []
     for w in wanted:
