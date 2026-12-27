@@ -17,7 +17,9 @@
 # --suspend-cycles drives DeviceSuspendResumeTests (#1132) and DeviceRealSocketSuspendResumeTests (#1289, #99; build
 # with --filter <test class>): when the player logs TURBOHTTP_SUSPEND_READY cycles=<n> [bg=<s>] [gap=<s>] it
 # waits gap seconds (default 6), backgrounds the app (opens Settings) for bg seconds (default 10) and brings it
-# back, n times (so gap also comes before the first suspension).
+# back, n times (so gap also comes before the first suspension). iOS picks the moment of the freeze, so stop-on=ping in
+# that line changes nothing here. A test that ends inconclusive (no freeze started with a Ping outstanding, #2002) is
+# named and fails the launch: it is neither a pass nor a test failure.
 # Results: <cache>/results-iOS-<sim|device>-<ts>.xml and the console log beside it
 # (<cache>: ${XDG_CACHE_HOME:-~/.cache}/turbohttp). Keep machine paths out of issues and PRs.
 # A build made with --with-unitask (the turbohttp-unitask file in <xcode dir>, #1644) also fails a launch in which no
@@ -171,6 +173,7 @@ for i in $(seq 1 "$launches"); do
   if [ ! -s "$out" ]; then echo "run-ios-player: launch $i left no results.xml (console $console)"; status=1; continue; fi
   grep -q 'partial="true"' "$out" && { echo "run-ios-player: launch $i results are partial (the run did not finish)"; status=1; }
   python3 "$repo/Tools~/unity/summarize_results.py" "$out" "$key" "$filtered" "$repo/Tools~/unity/skip-baseline.txt" || status=1
+  if [ "$suspend" = 1 ]; then python3 "$repo/Tools~/unity/suspend_verdict.py" run-ios-player "$out" || status=1; fi
   if [ -f "$xcode/turbohttp-unitask" ]; then
     python3 "$repo/Tools~/ci/unitask_pin.py" check-results "$out" || status=1
   fi

@@ -17,12 +17,15 @@ namespace TurboHTTP.Tests.UnityModule
 {
     /// <summary>
     /// #1132 / #99 device row: the WebSocket keep-alive across real application suspensions. The peer answers
-    /// every Ping late (<see cref="PongDelay"/>, inside <see cref="PongTimeout"/>), so a suspension usually
-    /// starts with a Ping outstanding: on resume the client's expired pong deadline and the peer's late Pong
+    /// every Ping late (<see cref="PongDelay"/>, inside <see cref="PongTimeout"/>), so a suspension can start
+    /// with a Ping outstanding: on resume the client's expired pong deadline and the peer's late Pong
     /// race, which is the ordering the issue says only a device shows. The connection must stay open through
-    /// every resume. Runs only under <c>Tools~/unity/run-ios-player.sh --suspend-cycles</c>, which backgrounds
-    /// and foregrounds the app after <c>TURBOHTTP_SUSPEND_READY</c>; the main thread keeps yielding so the
-    /// player answers its lifecycle events.
+    /// every resume. Runs only under <c>--suspend-cycles</c> of <c>Tools~/unity/run-ios-player.sh</c> or
+    /// <c>run-device-tests.sh</c>, which backgrounds and foregrounds the app after
+    /// <c>TURBOHTTP_SUSPEND_READY</c>; the main thread keeps yielding so the player answers its lifecycle events.
+    /// Each Ping is announced (<c>TURBOHTTP_SUSPEND_PING_IN_FLIGHT</c>) for the Android driver, which stops the
+    /// process on one. A run in which no long freeze started with a Ping outstanding is inconclusive, and both
+    /// drivers fail on that (#2002).
     /// </summary>
     public sealed class DeviceSuspendResumeTests
     {
@@ -33,16 +36,14 @@ namespace TurboHTTP.Tests.UnityModule
         private const float RunBoundSeconds = 300f;
         private const float SettleSeconds = 4f;
 
-        private readonly object _gate = new object();
-        private readonly List<(long Ping, long Pong)> _pings = new List<(long Ping, long Pong)>();
+        private readonly SuspendPingRecord _record = new SuspendPingRecord();
         private volatile bool _stop;
-        private readonly List<(long Start, long End)> _freezes = new List<(long Start, long End)>();
         private Task _cleanup;
         private readonly TaskCompletionSource<bool> _textFrame =
             new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         private volatile string _textPayload;
 
-        [UnityTest, Explicit("needs the run-ios-player.sh --suspend-cycles driver to background the app (#1132, #99)")]
+        [UnityTest, Explicit("needs the --suspend-cycles driver of run-device-tests.sh or run-ios-player.sh to background the app (#1132, #99)")]
         [Category("DeviceSuspend")]
         [Timeout(600000)] // UnityTest's default 180 s is shorter than RunBoundSeconds plus the settle and send waits
         public IEnumerator KeepAlive_AppSuspendedWithLatePongs_StaysOpenThroughEveryResume()
@@ -75,7 +76,7 @@ namespace TurboHTTP.Tests.UnityModule
                 long lastResume = WebSocketConnection.ApplicationResumedTimestamp;
                 long lastFrame = Stopwatch.GetTimestamp();
                 float deadline = Time.realtimeSinceStartup + RunBoundSeconds;
-                Debug.Log("TURBOHTTP_SUSPEND_READY cycles=" + Cycles);
+                Debug.Log("TURBOHTTP_SUSPEND_READY cycles=" + Cycles + " stop-on=ping");
 
                 while (gaps.Count < Cycles && Time.realtimeSinceStartup < deadline)
                 {
@@ -111,33 +112,16 @@ namespace TurboHTTP.Tests.UnityModule
                 yield return WaitForTask(_textFrame.Task, 15f, "the peer receiving the post-resume text");
                 Assert.AreEqual("after-resume", _textPayload);
 
-                int outstanding = 0;
-                double longest = 0;
-                int freezes;
-                lock (_gate)
-                {
-                    freezes = _freezes.Count;
-                    foreach (var freeze in _freezes)
-                    {
-                        longest = Math.Max(longest, Seconds(freeze.End - freeze.Start));
-                        foreach (var ping in _pings)
-                        {
-                            if (ping.Ping < freeze.Start && (ping.Pong == 0 || ping.Pong > freeze.End))
-                            {
-                                outstanding++;
-                                break;
-                            }
-                        }
-                    }
-                }
-
-                Debug.Log("TURBOHTTP_SUSPEND_RESULT resumes=" + gaps.Count + " process-freezes=" + freezes
-                    + " with-ping-outstanding=" + outstanding + " longest-freeze=" + longest.ToString("F1")
+                long pongTimeout = (long)(PongTimeout.TotalSeconds * Stopwatch.Frequency);
+                var count = _record.Count(pongTimeout);
+                Debug.Log("TURBOHTTP_SUSPEND_RESULT resumes=" + gaps.Count + " process-freezes=" + count.Freezes
+                    + " with-ping-outstanding=" + count.WithPingOutstanding
+                    + " longest-freeze=" + Seconds(count.Longest).ToString("F1")
                     + "s grace-waits=" + connection.KeepAlivePongGraceWaits
                     + " liveness-extensions=" + connection.KeepAliveLivenessExtensions);
-                Assert.Greater(longest, PongTimeout.TotalSeconds,
-                    "the process never froze for longer than the pong timeout in the background (the OS kept it running)");
-                Assert.GreaterOrEqual(outstanding, 1, "no process freeze started with a Ping outstanding");
+                string inconclusive = _record.InconclusiveReason(pongTimeout);
+                if (inconclusive != null)
+                    Assert.Inconclusive(inconclusive + " (#2002)");
             }
             finally
             {
@@ -178,16 +162,12 @@ namespace TurboHTTP.Tests.UnityModule
                 Thread.Sleep(50);
                 long now = Stopwatch.GetTimestamp();
                 if (now - last > Stopwatch.Frequency)
-                {
-                    lock (_gate)
-                        _freezes.Add((last, now));
-                }
-
+                    _record.AddFreeze(last, now);
                 last = now;
             }
         }
 
-        // Reads the client's frames; answers each Ping after PongDelay and records when.
+        // Reads the client's frames; announces each Ping, answers it after PongDelay and records when.
         private async Task PumpAsync(InMemoryWebSocketPeer peer)
         {
             var replies = new List<Task>();
@@ -217,20 +197,15 @@ namespace TurboHTTP.Tests.UnityModule
                 if (frame.Opcode != WebSocketOpcode.Ping)
                     continue;
 
-                int index;
-                lock (_gate)
-                {
-                    index = _pings.Count;
-                    _pings.Add((Stopwatch.GetTimestamp(), 0));
-                }
-
-                replies.Add(ReplyLateAsync(peer, frame.Payload, index));
+                int number = _record.AddPing(Stopwatch.GetTimestamp());
+                replies.Add(ReplyLateAsync(peer, frame.Payload, number));
+                Debug.Log("TURBOHTTP_SUSPEND_PING_IN_FLIGHT n=" + number);
             }
 
             await Task.WhenAll(replies).ConfigureAwait(false);
         }
 
-        private async Task ReplyLateAsync(InMemoryWebSocketPeer peer, byte[] payload, int index)
+        private async Task ReplyLateAsync(InMemoryWebSocketPeer peer, byte[] payload, int number)
         {
             await Task.Delay(PongDelay).ConfigureAwait(false);
             if (_stop)
@@ -244,8 +219,7 @@ namespace TurboHTTP.Tests.UnityModule
                 return;
             }
 
-            lock (_gate)
-                _pings[index] = (_pings[index].Ping, Stopwatch.GetTimestamp());
+            _record.SetPong(number, Stopwatch.GetTimestamp());
         }
 
         private static double Seconds(long ticks) => (double)ticks / Stopwatch.Frequency;
