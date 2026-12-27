@@ -279,6 +279,25 @@ namespace TurboHTTP.Transport.Tls
         }
 
         /// <summary>
+        /// True when <see cref="Verify(IReadOnlyList{byte[]}, string, DateTime)"/> would call the
+        /// installed platform verifier: a handshake then runs its input on a verifier thread (#923).
+        /// False when it rejects or uses the test anchors on the calling thread.
+        /// </summary>
+        internal static bool UsesPlatformVerifier
+        {
+            get
+            {
+                if (Volatile.Read(ref s_platformVerifier) == null)
+                    return false;
+#if UNITY_INCLUDE_TESTS || TURBOHTTP_DEV_HARNESS
+                return PlatformVerifierTrustsTestAnchors || SnapshotTestTrustAnchors().Length == 0;
+#else
+                return true;
+#endif
+            }
+        }
+
+        /// <summary>
         /// Verifies <paramref name="chainDer"/> (leaf first, as sent by the server) for
         /// <paramref name="host"/> (platform form: <see cref="TlsHostName.ToTargetHost"/>) at
         /// <paramref name="verificationTimeUtc"/>. The platform verifiers also apply their own SSL

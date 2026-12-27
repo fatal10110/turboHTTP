@@ -30,7 +30,8 @@ namespace TurboHTTP.Transport.BouncyCastle
     /// <item><see cref="TlsUtilities.CheckPeerSigAlgs"/> on the path the platform built (leaf to
     /// anchor), so every certificate signature in it uses an algorithm this client offered.</item>
     /// </list>
-    /// <para>Runs synchronously on the handshake thread inside BouncyCastle's input processing.
+    /// <para>Runs synchronously inside BouncyCastle's input processing, on a verifier thread when a
+    /// platform verifier is used (<see cref="PlatformVerifierThread"/>, #923).
     /// One instance per handshake; no shared state besides the verifier's immutable anchor snapshot.
     /// Every BouncyCastle API used for certificate checks stays in this file: the vendored-library
     /// strip computes its kept closure from it (Runtime/Transport/BouncyCastle/README.md).</para>
@@ -45,6 +46,17 @@ namespace TurboHTTP.Transport.BouncyCastle
             _context = context ?? throw new ArgumentNullException(nameof(context));
             _targetHost = targetHost ?? throw new ArgumentNullException(nameof(targetHost));
         }
+
+        /// <summary>
+        /// Whether <see cref="NotifyServerCertificate"/> may call a platform verifier, so that the
+        /// handshake input that reaches it belongs on a verifier thread (#923).
+        /// </summary>
+        internal static bool UsesPlatformVerifier =>
+#if UNITY_ANDROID && !UNITY_EDITOR
+            true; // registered by the first NotifyServerCertificate
+#else
+            ServerCertificateVerifier.UsesPlatformVerifier;
+#endif
 
         public TlsCredentials GetClientCredentials(CertificateRequest certificateRequest)
         {
