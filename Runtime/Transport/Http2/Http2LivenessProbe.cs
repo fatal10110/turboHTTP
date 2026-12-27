@@ -19,7 +19,7 @@ namespace TurboHTTP.Transport.Http2
     /// sends one PING, not one each. When to probe is the connection's decision; the probe holds no lock. The
     /// owner of every field is stated at the field.
     /// </summary>
-    internal sealed class Http2LivenessProbe
+    internal sealed partial class Http2LivenessProbe
     {
         /// <summary>What the probe needs from its connection.</summary>
         internal interface IHost
@@ -109,7 +109,13 @@ namespace TurboHTTP.Transport.Http2
         /// presumed dead and <see cref="IHost.CloseUnresponsive"/> is called before the result is known. Cancelled
         /// when the connection closes; <paramref name="ct"/> ends only this caller's wait.
         /// </summary>
-        internal Task<LivenessCycleResult> ProbeAsync(CancellationToken ct) => AwaitProbeAsync(GetOrStartProbe(), ct);
+        internal Task<LivenessCycleResult> ProbeAsync(CancellationToken ct)
+        {
+            var probe = GetOrStartProbe();
+            var wait = AwaitProbeAsync(probe, ct);
+            TraceWaiter(probe, ct, wait);
+            return wait;
+        }
 
         /// <summary>
         /// Idle-reuse probe: one PING before a request reuses a connection that received no frame for
@@ -141,13 +147,6 @@ namespace TurboHTTP.Transport.Http2
                     requestBodyUnused: true);
             }
         }
-
-#if UNITY_INCLUDE_TESTS
-        /// <summary>Test builds only (#1719): what a PING cycle that does not end waits for.</summary>
-        internal string DescribeForTest() =>
-            $"PING cycle {Volatile.Read(ref _activeProbe)?.Status.ToString() ?? "none"}, "
-            + $"PING ACK {Volatile.Read(ref _pingAckSignal)?.Task.Status.ToString() ?? "none"}";
-#endif
 
         /// <summary>
         /// The PING probe in flight, or a new one. The probe runs under the connection token, not a
@@ -201,16 +200,28 @@ namespace TurboHTTP.Transport.Http2
             {
                 var cancelled = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
                 using (ct.Register(
-                           state => ((TaskCompletionSource<bool>)state).TrySetResult(true),
+                           state =>
+                           {
+                               TraceWaitCallback(state, ends: false);
+                               ((TaskCompletionSource<bool>)state).TrySetResult(true);
+                               TraceWaitCallback(state, ends: true);
+                           },
                            cancelled,
                            useSynchronizationContext: false))
                 {
-                    if (await Task.WhenAny(probe, cancelled.Task).ConfigureAwait(false) != probe)
+                    var first = Task.WhenAny(probe, cancelled.Task);
+                    TraceWait(probe, ct, "waits for the probe or its token", first, cancelled);
+                    var ended = await first.ConfigureAwait(false);
+                    TraceWait(probe, ct, "was resumed and disposes its token registration");
+                    if (ended != probe)
                         ct.ThrowIfCancellationRequested();
                 }
             }
 
-            return await probe.ConfigureAwait(false);
+            TraceWait(probe, ct, "waits for the probe", probe);
+            var result = await probe.ConfigureAwait(false);
+            TraceWait(probe, ct, "has the result of the probe");
+            return result;
         }
 
         private async Task<LivenessCycleResult> RunProbeAsync(CancellationToken ct)
@@ -224,7 +235,11 @@ namespace TurboHTTP.Transport.Http2
             Task send = null;
             try
             {
-                using (var deadlineCts = CancellationTokenSource.CreateLinkedTokenSource(ct))
+                using (var deadlineCts = CancellationTokenSource.CreateLinkedTokenSource(ct
+#if UNITY_INCLUDE_TESTS
+                    .EnclosedBy(_deadlineCallback)
+#endif
+                    ))
                 {
                     // The deadline starts before the write: a peer that stopped reading can block the
                     // write itself once the socket buffers are full.

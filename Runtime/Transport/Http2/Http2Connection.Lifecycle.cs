@@ -432,7 +432,11 @@ namespace TurboHTTP.Transport.Http2
             {
                 while (!ct.IsCancellationRequested)
                 {
-                    var delay = _timerDelay(_maintenanceInterval, ct);
+                    var delay = _timerDelay(_maintenanceInterval, ct
+#if UNITY_INCLUDE_TESTS
+                        .EnclosedBy(_maintenanceDelayCallback)
+#endif
+                        );
                     TraceMaintenance("waits for its delay", delay);
                     await delay.ConfigureAwait(false);
                     TraceMaintenance("does its work");
@@ -444,6 +448,7 @@ namespace TurboHTTP.Transport.Http2
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
+                TraceMaintenance("ends, the token ended its delay");
             }
             catch (ObjectDisposedException)
             {

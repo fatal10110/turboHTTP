@@ -58,7 +58,11 @@ namespace TurboHTTP.Transport.Http2
             {
                 while (!ct.IsCancellationRequested)
                 {
-                    var delay = _timerDelay(_pingInterval, ct);
+                    var delay = _timerDelay(_pingInterval, ct
+#if UNITY_INCLUDE_TESTS
+                        .EnclosedBy(_keepAliveDelayCallback)
+#endif
+                        );
                     TraceKeepAlive("waits for its delay", delay);
                     await delay.ConfigureAwait(false);
                     if (TryStopKeepAlive())
@@ -73,6 +77,7 @@ namespace TurboHTTP.Transport.Http2
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
                 // Expected during disposal.
+                TraceKeepAlive("ends, the token ended its wait");
             }
             catch (ObjectDisposedException)
             {
