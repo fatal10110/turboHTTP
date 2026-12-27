@@ -161,7 +161,7 @@ namespace TurboHTTP.Tests.Transport.Tls
         }
 
         [Test]
-        public void ServerFlightInSingleBytes_CompletesWithOneVerification()
+        public void Cancel_DuringTheSlotWait_NeverStartsTheVerification()
         {
             int entered = 0;
             Install((chain, host, time) =>
@@ -172,10 +172,58 @@ namespace TurboHTTP.Tests.Transport.Tls
 
             AssertAsync.Run(async () =>
             {
+                var limits = PlatformVerifierLimits.Default;
+                int taken = 0;
+                try
+                {
+                    for (; taken < limits.MaxRunning; taken++)
+                        Assert.IsTrue(limits.TryEnterRunning());
+
+                    using var cts = new CancellationTokenSource();
+                    var inner = new PumpedStream(await BouncyCastleLoopbackServer.ConnectAsync(_server.Port), _pump);
+                    var wrap = _provider.WrapAsync(inner, Host, Array.Empty<string>(), cts.Token);
+                    await Within(inner.FirstReadDelivered, ProbeBound, "The handshake must be waiting for a slot.");
+
+                    cts.Cancel();
+                    Assert.IsInstanceOf<OperationCanceledException>(await FailureOf(wrap));
+                    Assert.IsTrue(inner.IsDisposed);
+
+                    // The first slot goes straight to the waiting handshake, so none is held once its
+                    // step has ended, and only then.
+                    for (; taken > 0; taken--)
+                        limits.ExitRunning();
+                    Assert.IsTrue(SpinWait.SpinUntil(() => limits.Running == 0, Bound), "Every slot must be given back.");
+                    Assert.AreEqual(0, entered, "Nobody waits for this verdict: the verifier must not run.");
+                    Assert.AreEqual(1, inner.Writes, "Only the ClientHello was sent.");
+                }
+                finally
+                {
+                    for (; taken > 0; taken--)
+                        limits.ExitRunning();
+                }
+            });
+        }
+
+        [Test]
+        public void ServerFlightInSingleBytes_CompletesWithOneVerification_OnAVerifierThread()
+        {
+            int entered = 0, offVerifierThread = 0;
+            Install((chain, host, time) =>
+            {
+                Interlocked.Increment(ref entered);
+                if (PlatformVerifierThread.Current == null)
+                    Interlocked.Increment(ref offVerifierThread);
+                return Trust(chain);
+            });
+
+            AssertAsync.Run(async () =>
+            {
                 using var cts = new CancellationTokenSource(Bound);
                 var inner = new PumpedStream(await BouncyCastleLoopbackServer.ConnectAsync(_server.Port), _pump, maxRead: 1);
                 (await _provider.WrapAsync(inner, Host, Array.Empty<string>(), cts.Token)).SecureStream.Dispose();
                 Assert.AreEqual(1, entered);
+                Assert.AreEqual(0, offVerifierThread,
+                    "A Certificate record that a later read completes must not be processed on the read thread.");
             });
         }
 
@@ -215,13 +263,18 @@ namespace TurboHTTP.Tests.Transport.Tls
             });
         }
 
-        [Test]
-        public void RejectedOrBusy_FailsTheHandshake_AndStillSendsTheAlert([Values(false, true)] bool busy)
+        [TestCase("test rejection")]
+        [TestCase("platform verifier failed: InvalidOperationException")]
+        [TestCase("platform verifier busy")]
+        public void NoTrustedVerdict_FailsTheHandshake_AndStillSendsTheAlert(string detail)
         {
+            bool busy = detail == "platform verifier busy";
             int entered = 0;
             Install((chain, host, time) =>
             {
                 Interlocked.Increment(ref entered);
+                if (detail != "test rejection")
+                    throw new InvalidOperationException();
                 return new CertificateVerificationResult(CertificateVerificationStatus.UntrustedRoot, "test rejection", null);
             });
 
@@ -234,7 +287,7 @@ namespace TurboHTTP.Tests.Transport.Tls
                 var inner = new PumpedStream(await BouncyCastleLoopbackServer.ConnectAsync(_server.Port), _pump);
                 var (_, handshake) = StartHandshake(inner, limits);
 
-                AssertCertificateRejection(await FailureOf(handshake), busy ? "platform verifier busy" : "test rejection");
+                AssertCertificateRejection(await FailureOf(handshake), detail);
                 Assert.AreEqual(busy ? 0 : 1, entered);
                 Assert.AreEqual(2, inner.Writes, "The ClientHello and the alert, nothing else.");
                 Assert.AreEqual(AlertRecord, inner.LastRecordType, "RFC 8446 section 6.2: the rejection is reported with an alert.");

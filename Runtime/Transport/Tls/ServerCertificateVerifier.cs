@@ -101,8 +101,10 @@ namespace TurboHTTP.Transport.Tls
     /// <para>Every platform verifies through the OS verifier, run by
     /// <see cref="PlatformVerifierRunner"/> with the platform trust store and policy, revocation off
     /// (decision A: no OCSP/CRL; the provider does not request staples either) and no network
-    /// fetch: certificate evaluation runs synchronously on the handshake thread and the handshake
-    /// deadline cannot interrupt it (#142). Windows Editor and players use crypt32
+    /// fetch. A handshake evaluates the certificate on a verifier thread
+    /// (<see cref="PlatformVerifierThread"/>, #923): its deadline (#142) and a cancel end the handshake
+    /// at once, while the evaluation goes on until it returns and its verdict is discarded. Windows
+    /// Editor and players use crypt32
     /// (<see cref="WindowsCertificateVerifier"/>), macOS Editor and players Security.framework
     /// SecTrust (<see cref="MacSecTrustVerifier"/>), iOS SecTrust through the native bridge
     /// (<see cref="AppleTrustVerifier"/>), all installed here; Android

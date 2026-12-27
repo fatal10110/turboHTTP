@@ -206,7 +206,15 @@ namespace TurboHTTP.Transport.Tls
 
                 if (abandoned)
                 {
-                    try { _work.OnAbandonedStepEnded(); } catch { }
+                    try
+                    {
+                        _work.OnAbandonedStepEnded();
+                    }
+                    catch
+                    {
+                        // The end of a worker thread: an escaping exception terminates the process, and the
+                        // handshake that would report it failed when the step was abandoned.
+                    }
                 }
                 else if (error != null)
                 {

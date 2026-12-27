@@ -49,7 +49,7 @@ namespace TurboHTTP.Transport.Tls
 
         /// <summary>
         /// Production bounds: 10 s per call (under <c>TurboTlsClient.DefaultHandshakeTimeoutMillis</c>,
-        /// 30 s, which cannot interrupt a synchronous call, #142), 4 abandoned calls and
+        /// 30 s, which ends the handshake but not a native call in progress, #142), 4 abandoned calls and
         /// <see cref="DefaultMaxRunning"/> running calls.
         /// </summary>
         internal static readonly PlatformVerifierLimits Default =
@@ -77,7 +77,8 @@ namespace TurboHTTP.Transport.Tls
 
         /// <summary>
         /// Longest a native call may run before the chain is rejected, and longest a verification
-        /// waits for a free thread slot (<see cref="MaxRunning"/>).
+        /// waits for a free thread slot (<see cref="MaxRunning"/>). For a handshake the first bound
+        /// covers the whole step on the verifier thread (<see cref="PlatformVerifierThread"/>).
         /// </summary>
         internal TimeSpan Timeout { get; }
 

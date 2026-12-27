@@ -78,6 +78,23 @@ namespace TurboHTTP.Tests.Transport.Tls
         }
 
         [Test]
+        public void VerifierThatThrows_IsARejection_AndGivesItsSlotBack()
+        {
+            AssertAsync.Run(async () =>
+            {
+                var limits = new PlatformVerifierLimits(Bound, maxAbandoned: 1, maxRunning: 1);
+                var step = new TestStep(null, (chain, host, time) => throw new InvalidOperationException("secret"), limits);
+
+                Assert.AreEqual(PlatformVerifierStepOutcome.Reached, await Bounded(PlatformVerifierThread.RunAsync(step, limits)));
+                Assert.AreEqual(CertificateVerificationStatus.Invalid, step.Result.Status);
+                Assert.AreEqual("platform verifier failed: InvalidOperationException", step.Result.Detail,
+                    "The type only: a platform message could carry certificate contents.");
+                Assert.AreEqual(0, limits.Running);
+                Assert.AreEqual(0, limits.Abandoned);
+            });
+        }
+
+        [Test]
         public void NoFreeSlot_WaitsWithoutBlockingTheCaller_ThenRunsOrRejects()
         {
             AssertAsync.Run(async () =>
