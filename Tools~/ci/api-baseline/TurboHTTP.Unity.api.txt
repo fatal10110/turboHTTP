@@ -205,11 +205,11 @@ public sealed class TurboHTTP.Unity.Mobile.Android.AndroidBackgroundWorkBridge :
   public bool TryEnqueueDeferredWork(string dedupeKey)
   public bool TryMarkReplayComplete(string dedupeKey)
 public sealed class TurboHTTP.Unity.Mobile.Android.AndroidBackgroundWorkConfig
+  [Obsolete] public int GuardGraceMilliseconds { get; set; }
   public .ctor()
   public TurboHTTP.Unity.Mobile.Android.AndroidBackgroundWorkConfig Clone()
   public bool EnableDeferredWork { get; set; }
   public int BackgroundBudgetMilliseconds { get; set; }
-  public int GuardGraceMilliseconds { get; set; }
   public int MaxQueuedRequests { get; set; }
   public string PluginClassName { get; set; }
 public static class TurboHTTP.Unity.Mobile.Android.AndroidCleartextTrafficPolicy

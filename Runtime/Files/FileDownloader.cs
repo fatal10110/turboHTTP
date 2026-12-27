@@ -248,6 +248,12 @@ namespace TurboHTTP.Files
         /// <summary>Suffix of the sidecar holding the partial's strong validator (sent as If-Range).</summary>
         internal const string ValidatorFileSuffix = ".part.validator";
 
+        /// <summary>
+        /// Longest path Windows opens for a runtime without long path support: MAX_PATH (260)
+        /// counts the terminating null character.
+        /// </summary>
+        private const int WindowsMaxPathLength = 259;
+
         // File.WriteAllText's encoding: UTF-8 without a byte order mark.
         private static readonly UTF8Encoding Utf8NoBom = new UTF8Encoding(false);
 
@@ -311,6 +317,14 @@ namespace TurboHTTP.Files
         internal Func<long> MonotonicTimestampProvider { get; set; } = Stopwatch.GetTimestamp;
 
         /// <summary>
+        /// Reads the attributes that tell whether this runtime opens a path over
+        /// <see cref="WindowsMaxPathLength"/>; <c>null</c> where that limit does not exist (every
+        /// platform but Windows), so nothing is probed. Replaced only by tests (#1497).
+        /// </summary>
+        internal Func<string, FileAttributes> LongPathAttributesReader { get; set; } =
+            RuntimeInformation.IsOSPlatform(OSPlatform.Windows) ? File.GetAttributes : (Func<string, FileAttributes>)null;
+
+        /// <summary>
         /// Creates a downloader that sends its requests through <paramref name="client"/> (its
         /// interceptors, timeouts and transport apply). The client is not owned or disposed.
         /// </summary>
@@ -350,10 +364,18 @@ namespace TurboHTTP.Files
         /// link or a hard link are not recognized as the same destination. The exclusion does not
         /// span processes: another process writing the same destination (an app extension, a second
         /// player instance) is not detected.</para>
+        /// <para>On Windows the <c>.part</c> path (5 characters longer than the destination) must fit
+        /// the path limit of the runtime. Where the runtime has no long path support that limit is 259
+        /// characters, so the full destination path can have at most 254; a longer one throws
+        /// <see cref="PathTooLongException"/> before the request is sent.</para>
         /// </summary>
         /// <exception cref="IOException">
         /// Another download in this process is using <paramref name="destinationPath"/> or one of
         /// its sidecar paths; nothing was sent or written. Also thrown for file-system failures.
+        /// </exception>
+        /// <exception cref="PathTooLongException">
+        /// On Windows, <c>destinationPath + ".part"</c> is longer than the paths this runtime can open;
+        /// nothing was sent or written.
         /// </exception>
         /// <exception cref="UHttpException">
         /// HTTP request failed, or the file would exceed <see cref="DownloadOptions.MaxBytes"/>
@@ -401,6 +423,7 @@ namespace TurboHTTP.Files
                 MonotonicTimestampProvider ?? Stopwatch.GetTimestamp);
             if (session.BasePath != null)
                 EnsureWithinBasePath(session);
+            EnsurePartPathFits(session.PartPath, LongPathAttributesReader);
 
             // Before the first read of the partial: a second call for these paths fails here and
             // never reads, truncates or deletes the files of the call that holds them (#1025).
@@ -439,6 +462,94 @@ namespace TurboHTTP.Files
             finally
             {
                 ReleaseDestination(session);
+            }
+        }
+
+        /// <summary>
+        /// Refuses, before the request, a <c>.part</c> path this runtime cannot open: Windows Mono and
+        /// IL2CPP report such a path as a missing directory only when the body is written (#1497).
+        /// The validator sidecar is not checked: its write is best-effort.
+        /// </summary>
+        private static void EnsurePartPathFits(string partPath, Func<string, FileAttributes> readAttributes)
+        {
+            if (readAttributes == null ||
+                partPath.Length <= WindowsMaxPathLength ||
+                CanOpenLongPath(partPath, readAttributes))
+            {
+                return;
+            }
+
+            throw new PathTooLongException(
+                "The temporary file path of this download is " +
+                partPath.Length.ToString(CultureInfo.InvariantCulture) + " characters long, over the " +
+                WindowsMaxPathLength.ToString(CultureInfo.InvariantCulture) +
+                "-character limit of paths this runtime can open on Windows. Use a destination path of at most " +
+                (WindowsMaxPathLength - PartFileSuffix.Length).ToString(CultureInfo.InvariantCulture) +
+                " characters (\"" + PartFileSuffix + "\" is added to it): " + partPath);
+        }
+
+        /// <summary>
+        /// Asks the runtime whether it opens a path over <see cref="WindowsMaxPathLength"/> (CoreCLR
+        /// does, and a process with Windows long paths enabled) instead of assuming it from the length.
+        /// Windows reports a path over the limit as "path not found", like a missing directory, so the
+        /// probe is a file directly in a directory that exists: the path itself, or, when its
+        /// directory is still to be created, a long name in the nearest existing one.
+        /// </summary>
+        internal static bool CanOpenLongPath(string path, Func<string, FileAttributes> readAttributes)
+        {
+            string directory = Path.GetDirectoryName(path);
+            string existing = directory;
+            while (!string.IsNullOrEmpty(existing) && !IsExistingDirectory(existing, readAttributes))
+                existing = Path.GetDirectoryName(existing);
+
+            // No reachable ancestor (a missing drive): not a length problem, the write reports it.
+            if (string.IsNullOrEmpty(existing))
+                return true;
+
+            string probe = path;
+            if (existing.Length != directory.Length)
+            {
+                probe = EnsureTrailingDirectorySeparator(existing);
+                probe = probe.PadRight(Math.Max(WindowsMaxPathLength, probe.Length) + 1, 'p');
+            }
+
+            try
+            {
+                readAttributes(probe);
+                return true;
+            }
+            catch (DirectoryNotFoundException)
+            {
+                return false;
+            }
+            catch (PathTooLongException)
+            {
+                return false;
+            }
+            catch (IOException)
+            {
+                // The file system answered for the long path (usually FileNotFoundException).
+                return true;
+            }
+            catch (UnauthorizedAccessException)
+            {
+                return true;
+            }
+        }
+
+        private static bool IsExistingDirectory(string path, Func<string, FileAttributes> readAttributes)
+        {
+            try
+            {
+                return (readAttributes(path) & FileAttributes.Directory) != 0;
+            }
+            catch (IOException)
+            {
+                return false;
+            }
+            catch (UnauthorizedAccessException)
+            {
+                return false;
             }
         }
 

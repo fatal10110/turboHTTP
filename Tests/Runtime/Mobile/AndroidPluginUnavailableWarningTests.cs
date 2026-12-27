@@ -61,10 +61,6 @@ namespace TurboHTTP.Tests.Mobile
         {
             public bool EnsureInitialized() => throw new InvalidOperationException("class not found");
 
-            public bool BeginGuard(string scopeId, int graceMilliseconds) => throw new InvalidOperationException("class not found");
-
-            public void EndGuard(string scopeId) => throw new InvalidOperationException("class not found");
-
             public bool EnqueueDeferredWork(string dedupeKey) => throw new InvalidOperationException("class not found");
 
             public void CancelDeferredWork(string dedupeKey) => throw new InvalidOperationException("class not found");
