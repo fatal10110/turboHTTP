@@ -34,6 +34,7 @@ namespace TurboHTTP.Transport.Http2
 
         private async Task ReadLoopAsync(CancellationToken ct)
         {
+            TraceReadLoop("reads and handles frames");
             try
             {
                 while (!ct.IsCancellationRequested)
@@ -44,9 +45,12 @@ namespace TurboHTTP.Transport.Http2
                     Http2FrameReadLease frameLease;
                     while (!_codec.TryReadFrame(_inboundMaxFrameSize, out frameLease))
                     {
-                        TraceReadLoop("waits for a stream read");
-                        _codec.CompleteRead(await _codec.ReadMoreAsync(ct).ConfigureAwait(false));
-                        TraceReadLoop("handles what it read");
+                        _codec.CompleteRead(await _codec.ReadMoreAsync(ct)
+#if UNITY_INCLUDE_TESTS
+                            .TraceWait(this) // records nothing for a read that completed at once (#2000)
+#endif
+                            .ConfigureAwait(false));
+                        TraceReadEnded();
                     }
 
                     using (frameLease)
@@ -96,12 +100,14 @@ namespace TurboHTTP.Transport.Http2
             catch (IOException) when (ct.IsCancellationRequested)
             {
                 // Expected: connection closed during shutdown
+                TraceReadLoop("ends, the token ended its read");
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
                 // The read observed the connection token. Only FailAllStreams and Dispose cancel it, and
                 // both fail the active streams themselves with the cause (Dispose: ObjectDisposedException).
                 // Failing them here with the cancellation raced that and replaced the cause (#1296).
+                TraceReadLoop("ends, the token ended its read");
             }
             catch (HpackDecodingException hdex)
             {
@@ -115,6 +121,7 @@ namespace TurboHTTP.Transport.Http2
                     await SendGoAwayAsync(Http2ErrorCode.CompressionError).ConfigureAwait(false);
                 }
                 catch { /* best effort */ }
+                TraceReadLoop("fails the connection");
                 FailAllStreams(pex);
             }
             catch (Http2ProtocolException pex)
@@ -126,10 +133,12 @@ namespace TurboHTTP.Transport.Http2
                     await SendGoAwayAsync(pex.ErrorCode).ConfigureAwait(false);
                 }
                 catch { /* best effort */ }
+                TraceReadLoop("fails the connection");
                 FailAllStreams(pex);
             }
             catch (Exception ex)
             {
+                TraceReadLoop("fails the connection");
                 FailAllStreams(ex);
             }
             finally

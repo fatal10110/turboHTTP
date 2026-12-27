@@ -46,7 +46,12 @@ namespace TurboHTTP.Transport.Http2
             try
             {
                 while (TryGetIdleWait(out var wait))
-                    await _timerDelay(wait, ct).ConfigureAwait(false);
+                {
+                    TraceDelayStarts("idle close", ct);
+                    var delay = _timerDelay(wait, ct);
+                    TraceDelayStarted("idle close", ct);
+                    await delay.ConfigureAwait(false);
+                }
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
