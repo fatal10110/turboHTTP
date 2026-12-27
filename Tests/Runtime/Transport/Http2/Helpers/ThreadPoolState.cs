@@ -18,6 +18,7 @@ namespace TurboHTTP.Tests.Transport.Http2.Helpers
     /// those two steps the whole time. A hit does not say how the item got there. "None" does not prove that nothing
     /// was lost: a later item may have taken the slot. .NET has other queues, and a stripped player may lack the
     /// fields: then the line says that it cannot tell.</para>
+    /// <para>The global queue is counted too (#1719).</para>
     /// </summary>
     internal static class ThreadPoolState
     {
@@ -43,7 +44,54 @@ namespace TurboHTTP.Tests.Transport.Http2.Helpers
             ThreadPool.GetMaxThreads(out int maximum, out _);
             ThreadPool.GetAvailableThreads(out int available, out _);
             return $"thread pool: busy workers={maximum - available}, minimum={minimum}, maximum={maximum}, "
-                + $"processors={Environment.ProcessorCount}; {DescribeWorkerQueues()}";
+                + $"processors={Environment.ProcessorCount}; {DescribeGlobalQueue()}; {DescribeWorkerQueues()}";
+        }
+
+        /// <summary>
+        /// The queue every worker shares: work queued from a thread outside the pool waits here. Items that stay in it
+        /// while the busy workers rise mean a starved pool, not a lost item.
+        /// </summary>
+        private static string DescribeGlobalQueue()
+        {
+            try
+            {
+                var globals = typeof(ThreadPool).Assembly.GetType("System.Threading.ThreadPoolGlobals");
+                object queue = globals?.GetField("workQueue", AnyMember)?.GetValue(null);
+                object head = queue?.GetType().GetField("queueHead", AnyMember)?.GetValue(queue);
+                return head == null
+                    ? "global queue: not readable on this runtime"
+                    : DescribeSegments(head, queue.GetType().GetField("numOutstandingThreadRequests", AnyMember)?.GetValue(queue));
+            }
+            catch (Exception ex)
+            {
+                // A diagnostic must not replace the failure it describes.
+                return "global queue: not readable (" + ex.GetType().Name + ")";
+            }
+        }
+
+        /// <summary>
+        /// Counts the items from <paramref name="head"/> to the last segment and names the first few. The workers go on
+        /// meanwhile, so the count is approximate.
+        /// </summary>
+        internal static string DescribeSegments(object head, object threadRequests)
+        {
+            const int named = 8;
+            int items = 0;
+            var names = new StringBuilder();
+            for (object segment = head; segment != null;
+                 segment = segment.GetType().GetField("Next", AnyMember).GetValue(segment))
+            {
+                foreach (object item in (Array)segment.GetType().GetField("nodes", AnyMember).GetValue(segment))
+                {
+                    // A worker clears the slot of an item it takes.
+                    if (item != null && ++items <= named)
+                        names.Append(items == 1 ? " (" : "; ").Append(DescribeItem(item));
+                }
+            }
+
+            if (items > 0)
+                names.Append(items > named ? "; ...)" : ")");
+            return "global queue items=" + items + names + ", thread requests=" + (threadRequests ?? "unknown");
         }
 
         private static string DescribeWorkerQueues()
