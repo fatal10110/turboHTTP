@@ -553,7 +553,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                         Length = 0
                     }, cts.Token);
 
-                    await serverCodec.ReadFrameAsync(16384, cts.Token);
+                    await serverCodec.ReadClientSettingsAckAsync(cts.Token);
                 }, cts.Token);
 
                 await conn.InitializeAndAwaitSettingsAckAsync(cts.Token);

@@ -59,7 +59,7 @@ namespace TurboHTTP.Tests.Transport.Http2
             // The gated-connection server wrote an empty SETTINGS and a SETTINGS ACK.
             long bytesSentToClient = 2 * FrameHeaderBytes;
             long peerStreamWindow = WindowTestInitialWindow;
-            long peerConnectionWindow = Http2Constants.DefaultInitialWindowSize;
+            long peerConnectionWindow = conn.ConnectionReceiveWindowTarget; // raised at the handshake (#406)
             long delivered = 0;
 
             var request = new UHttpRequest(HttpMethod.GET, new Uri("https://test.example.com/download"));

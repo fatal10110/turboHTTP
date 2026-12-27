@@ -77,6 +77,19 @@ namespace TurboHTTP.Transport.Http2
                 Math.Min(maxBufferedBytes, Math.Max(DefaultTargetBytes, initialStreamWindowSize)));
 
         /// <summary>
+        /// Connection setup, before the read loop starts: the credit that raises the window from the protocol's
+        /// 65535 to its target, 0 when the target is no larger. The caller writes it as one WINDOW_UPDATE right
+        /// after SETTINGS, which changes stream windows only (RFC 9113 Section 6.9.2), so the first response is
+        /// not held at 65535 bytes for a round trip (#406). It is counted here, before the frame is written.
+        /// </summary>
+        internal int TakeInitialCredit()
+        {
+            int increment = _target - Http2Constants.DefaultInitialWindowSize;
+            Interlocked.Add(ref _available, increment);
+            return increment;
+        }
+
+        /// <summary>
         /// Read loop: counts a received DATA frame, with its padding, against the window (RFC 9113 Section 6.1).
         /// The caller checked it against <see cref="Available"/>; only credit can arrive in between.
         /// </summary>
@@ -122,6 +135,9 @@ namespace TurboHTTP.Transport.Http2
                 return _host.EnqueueConnectionWindowUpdate(increment);
             }
         }
+
+        /// <summary>True when an update is due but the buffered bytes hold it back: soon no stream receives DATA.</summary>
+        internal bool IsCreditWithheld => Available < _target / 2 && BufferedBytes > _maxBufferedBytes;
 
         private bool IsUpdateDue() => Available < _target / 2 && BufferedBytes <= _maxBufferedBytes;
     }

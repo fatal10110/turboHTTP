@@ -83,7 +83,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                     Length = 0
                 }, ct);
 
-                await serverCodec.ReadFrameAsync(16384, ct);
+                await serverCodec.ReadClientSettingsAckAsync(ct);
             }, ct);
 
             await conn.InitializeAndAwaitSettingsAckAsync(ct);
@@ -125,7 +125,7 @@ namespace TurboHTTP.Tests.Transport.Http2
         [Test]
         public void Constructor_UsesStreamingOptionsThresholds()
         {
-            var http2Options = new Http2Options();
+            var http2Options = new Http2Options { InitialWindowSize = 65535 };
             var streamingOptions = new StreamingOptions
             {
                 DefaultStreamingSendBufferBytes = 48 * 1024,
@@ -345,7 +345,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                     Length = 0
                 }, ct);
 
-                await serverCodec.ReadFrameAsync(16384, ct);
+                await serverCodec.ReadClientSettingsAckAsync(ct);
             }, ct);
 
             await conn.InitializeAndAwaitSettingsAckAsync(ct);

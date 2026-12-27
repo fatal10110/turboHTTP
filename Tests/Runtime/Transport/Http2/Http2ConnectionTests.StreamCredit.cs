@@ -208,7 +208,7 @@ namespace TurboHTTP.Tests.Transport.Http2
             var peer = Task.Run(async () =>
             {
                 long streamWindow = windowBytes;
-                long connectionWindow = Http2Constants.DefaultInitialWindowSize;
+                long connectionWindow = conn.ConnectionReceiveWindowTarget; // raised at the handshake (#406)
                 int sent = 0;
                 while (sent < bodyBytes)
                 {
