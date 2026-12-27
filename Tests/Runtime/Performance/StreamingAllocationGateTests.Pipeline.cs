@@ -43,7 +43,6 @@ namespace TurboHTTP.Tests.Performance
 
         private static readonly byte[] s_pipelinePayload = CreatePatternBytes(PipelineChunkBytes * PipelineChunkCount);
         private static readonly byte[] s_uploadPayload = CreatePatternBytes(UploadSendBufferBytes * UploadChunkCount);
-        private static readonly byte[] s_http11ChunkedWire = CreateChunkedWire(s_http11Payload, Http11ChunkBytes);
 
         [UnityTest]
         public IEnumerator RetriedStreamingRead_SteadyStateManagedBytesPerRead_StaysWithinBudget()

@@ -32,6 +32,7 @@ namespace TurboHTTP.Tests.UnityModule
         {
             _ = MainThreadDispatcher.Instance;
             _client = new ScriptedWebSocketClient();
+            PoolLeakCheck.DrainFinalizers(); // the pool counters are process-wide (#1988)
             _baseline = ActiveCount;
         }
 

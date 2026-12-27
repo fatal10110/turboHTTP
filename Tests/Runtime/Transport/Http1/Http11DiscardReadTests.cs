@@ -27,6 +27,13 @@ namespace TurboHTTP.Tests.Transport.Http1
             Dispose
         }
 
+        // The pool counters below are process-wide (#1988).
+        [SetUp]
+        public void DrainFinalizers()
+        {
+            PoolLeakCheck.DrainFinalizers();
+        }
+
         [TestCase(Drain.Explicit, false)]
         [TestCase(Drain.Explicit, true)]
         [TestCase(Drain.Dispose, false)]

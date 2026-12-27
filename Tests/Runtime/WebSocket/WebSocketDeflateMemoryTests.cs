@@ -22,6 +22,13 @@ namespace TurboHTTP.Tests.WebSocket
 
         private static readonly byte[] Tail = { 0x00, 0x00, 0xFF, 0xFF };
 
+        // The pool counters below are process-wide (#1988).
+        [SetUp]
+        public void DrainFinalizers()
+        {
+            PoolLeakCheck.DrainFinalizers();
+        }
+
 #if NETCOREAPP
         // Managed bytes one warm 100 KB message may allocate. What is left is the DeflateStream with its zlib handle
         // objects, which .NET Standard 2.1 cannot reset, and the returned owner. Native zlib state is not counted.

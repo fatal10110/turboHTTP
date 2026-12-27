@@ -18,6 +18,13 @@ namespace TurboHTTP.Tests.Observability
     {
         private static readonly byte[] Chunk = { 1, 2, 3, 4 };
 
+        // The pool counters below are process-wide (#1988).
+        [SetUp]
+        public void DrainFinalizers()
+        {
+            PoolLeakCheck.DrainFinalizers();
+        }
+
         [Test]
         public void ReadCompletingAfterDispose_SkipsChunkCallback_AndStillForwardsTheBytes()
         {

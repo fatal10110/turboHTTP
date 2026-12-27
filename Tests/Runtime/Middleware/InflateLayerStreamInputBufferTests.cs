@@ -23,9 +23,7 @@ namespace TurboHTTP.Tests.Middleware
         [SetUp]
         public void DrainFinalizers()
         {
-            GC.Collect();
-            GC.WaitForPendingFinalizers();
-            GC.Collect();
+            PoolLeakCheck.DrainFinalizers();
         }
 
         [TestCase(400L, 1024)]

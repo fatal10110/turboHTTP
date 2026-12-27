@@ -17,6 +17,13 @@ namespace TurboHTTP.Tests.Transport.Http2
         private const int MaxFrameSize = Http2Constants.DefaultMaxFrameSize;
         private const int MaxBlockBytes = 64 * 1024;
 
+        // The pool counters below are process-wide (#1988).
+        [SetUp]
+        public void DrainFinalizers()
+        {
+            PoolLeakCheck.DrainFinalizers();
+        }
+
         [Test]
         public void Block_IsJoinedInFrameOrder_WithTheOpeningFramesFlags()
         {

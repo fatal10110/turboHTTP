@@ -21,6 +21,13 @@ namespace TurboHTTP.Tests.Pipeline
         private const int SixteenKiB = 16 * 1024;
         private const int ThirtyTwoKiB = 32 * 1024;
 
+        // The pool counters below are process-wide (#1988).
+        [SetUp]
+        public void DrainFinalizers()
+        {
+            PoolLeakCheck.DrainFinalizers();
+        }
+
         [TestCase(1024)]
         [TestCase(SixteenKiB)]
         [TestCase(ThirtyTwoKiB)]

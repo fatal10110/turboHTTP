@@ -18,8 +18,7 @@ namespace TurboHTTP.Tests.Core
         public void DrainFinalizers()
         {
             // Responses that earlier tests dropped count their buffers when finalized.
-            GC.Collect();
-            GC.WaitForPendingFinalizers();
+            PoolLeakCheck.DrainFinalizers();
         }
 
         // 1000 is no ArrayPool bucket size (the shared pool rejects such an array); 1024 is one.

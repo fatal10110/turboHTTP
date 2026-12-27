@@ -22,6 +22,13 @@ namespace TurboHTTP.Tests.Transport.Http1
     {
         private const int ReaderBufferBytes = 4096;
 
+        // The pool counters below are process-wide (#1988).
+        [SetUp]
+        public void DrainFinalizers()
+        {
+            PoolLeakCheck.DrainFinalizers();
+        }
+
         [Test]
         public void Dispose_DuringBufferedCopy_LeavesTheBufferToTheReadUntilItEnds()
         {

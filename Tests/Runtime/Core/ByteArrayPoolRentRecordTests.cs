@@ -75,6 +75,7 @@ namespace TurboHTTP.Tests.Core
         [Test]
         public void GetDiagnostics_RentAndReturnBetweenTwoCounterReads_DoesNotLowerTheActiveCount()
         {
+            PoolLeakCheck.DrainFinalizers(); // the pool counters are process-wide (#1988)
             long active = ByteArrayPool.GetDiagnostics().ActiveCount;
 
             // What another thread does between the reads; the hook runs once.

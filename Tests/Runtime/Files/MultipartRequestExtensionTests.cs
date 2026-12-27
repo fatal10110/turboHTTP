@@ -66,9 +66,7 @@ namespace TurboHTTP.Tests.Files
         public void WithMultipartBody_DisposedRequest_ThrowsWithoutLeak()
         {
             // Drain finalizers of earlier tests' abandoned buffers so they cannot shift the delta.
-            GC.Collect();
-            GC.WaitForPendingFinalizers();
-            GC.Collect();
+            PoolLeakCheck.DrainFinalizers();
             long baseline = ByteArrayPool.GetDiagnostics().ActiveCount;
 
             var builder = new MultipartFormDataBuilder("dispbnd");
