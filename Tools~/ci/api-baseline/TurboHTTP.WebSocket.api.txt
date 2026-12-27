@@ -172,6 +172,7 @@ public sealed class TurboHTTP.WebSocket.WebSocketConnectionOptions
   public System.TimeSpan PingInterval { get; set; }
   public System.TimeSpan PongTimeout { get; set; }
   public TurboHTTP.Core.HttpHeaders CustomHeaders { get; set; }
+  public TurboHTTP.Core.SocketIoMode SocketIoMode { get; set; }
   public TurboHTTP.Core.TlsBackend TlsBackend { get; set; }
   public TurboHTTP.WebSocket.ConnectionQualityBands QualityBands { get; set; }
   public TurboHTTP.WebSocket.WebSocketConnectionOptions Clone()

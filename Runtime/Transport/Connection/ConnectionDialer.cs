@@ -134,16 +134,17 @@ namespace TurboHTTP.Transport.Connection
         /// The stream <paramref name="mode"/> reads and writes <paramref name="socket"/> through. It owns the
         /// socket and closes it when disposed (the hold of <see cref="HoldingNetworkStream"/>, or channel
         /// ownership). <see cref="HoldingNetworkStream"/> releases the handle only once a read pending at disposal
-        /// ended (#384).
+        /// ended (#384). With <paramref name="disposeWaits"/> false the dispose of a channel mode never blocks, so a
+        /// token callback may run it (<see cref="SocketChannelStream"/>); <see cref="HoldingNetworkStream"/> never does.
         /// </summary>
-        internal static Stream CreateBaseStream(Socket socket, SocketIoMode mode)
+        internal static Stream CreateBaseStream(Socket socket, SocketIoMode mode, bool disposeWaits = true)
         {
             switch (mode)
             {
                 case SocketIoMode.Saea:
-                    return new SocketChannelStream(new SaeaSocketChannel(socket));
+                    return new SocketChannelStream(new SaeaSocketChannel(socket), disposeWaits);
                 case SocketIoMode.PollSelect:
-                    return new SocketChannelStream(new PollSelectSocketChannel(socket));
+                    return new SocketChannelStream(new PollSelectSocketChannel(socket), disposeWaits);
                 default: // NetworkStream
                     return new HoldingNetworkStream(socket);
             }

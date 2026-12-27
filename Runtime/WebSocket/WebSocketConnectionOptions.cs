@@ -268,6 +268,25 @@ namespace TurboHTTP.WebSocket
         public TlsBackend TlsBackend { get; set; } = TlsBackend.Auto;
 
         /// <summary>
+        /// Socket I/O implementation of this connection, for <c>ws://</c> and <c>wss://</c>, direct or through a
+        /// proxy. Defaults to <see cref="SocketIoMode.NetworkStream"/> for maximum compatibility. Independent of
+        /// <see cref="ConnectionPoolOptions.SocketIoMode"/>, which covers HTTP only. Honoured by
+        /// <c>RawSocketWebSocketTransport</c>; a custom <see cref="IWebSocketTransport"/> may ignore it.
+        /// </summary>
+        /// <remarks>
+        /// <para><see cref="SocketIoMode.PollSelect"/> runs one dedicated thread per connection for as long as the
+        /// connection is open. An open WebSocket always has a receive pending, so that thread wakes about 50 times per
+        /// second even when no message arrives: use it for a few connections, not for many. Code that continues after
+        /// an awaited call without a synchronization context can run on that thread; the connection receives nothing
+        /// while such code blocks.</para>
+        /// <para><see cref="SocketIoMode.Saea"/> is the mode for fewer allocations; #1812 has the measured bytes per
+        /// read.</para>
+        /// <para><see cref="SocketIoMode.Saea"/> and <see cref="SocketIoMode.PollSelect"/> are not yet validated for
+        /// WebSocket connections on an IL2CPP player (#2012).</para>
+        /// </remarks>
+        public SocketIoMode SocketIoMode { get; set; } = SocketIoMode.NetworkStream;
+
+        /// <summary>
         /// HTTP CONNECT proxy for the connection; <see cref="WebSocketProxySettings.None"/> connects directly. To use
         /// the <see cref="TurboHTTP.Core.ProxySettings"/> of an HTTP client, assign
         /// <see cref="WebSocketProxySettings.FromProxySettings"/>.
@@ -373,6 +392,7 @@ namespace TurboHTTP.WebSocket
                 CustomHeaders = CustomHeaders?.Clone() ?? new HttpHeaders(),
                 TlsProvider = TlsProvider,
                 TlsBackend = TlsBackend,
+                SocketIoMode = SocketIoMode,
                 ProxySettings = ProxySettings ?? WebSocketProxySettings.None,
                 AllowCleartext = AllowCleartext,
                 ReconnectPolicy = ReconnectPolicy
@@ -438,6 +458,8 @@ namespace TurboHTTP.WebSocket
             if (ConnectTimeout != Timeout.InfiniteTimeSpan && ConnectTimeout < TimeSpan.Zero)
                 throw new ArgumentOutOfRangeException(nameof(ConnectTimeout), "Must be >= 0 or Timeout.InfiniteTimeSpan.");
             ThrowIfAboveTimerLimit(ConnectTimeout, nameof(ConnectTimeout), " Use Timeout.InfiniteTimeSpan for no limit.");
+            if (SocketIoMode != SocketIoMode.NetworkStream && SocketIoMode != SocketIoMode.Saea && SocketIoMode != SocketIoMode.PollSelect)
+                throw new ArgumentOutOfRangeException(nameof(SocketIoMode), "Unknown SocketIoMode value.");
 
             // FragmentationThreshold sizes outbound frames and MaxFrameSize bounds inbound ones, so they are not
             // compared; a MaxFrameSize above MaxMessageSize is clamped, not rejected (#1143).
