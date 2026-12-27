@@ -33,16 +33,16 @@ namespace TurboHTTP.Transport.Http1
         private const string TruncatedMessage = "Unexpected end of stream";
         private const string LineTooLongMessage = "HTTP header line exceeds maximum length";
 
-        private const int BodyReadIdle = 0;
-        private const int BodyReadPending = 1;
-        private const int BodyReadAbandoned = 2;
-        private const int BodyReadStarting = 3;
+        private const int ReadIdle = 0;
+        private const int ReadPending = 1;
+        private const int ReadAbandoned = 2;
+        private const int ReadStarting = 3;
 
-        private static readonly Action<object> s_abandonBodyRead =
-            static state => ((BufferedStreamReader)state).AbandonBodyRead();
+        private static readonly Action<object> s_abandonRead =
+            static state => ((BufferedStreamReader)state).AbandonRead();
 
-        private static readonly WaitCallback s_failAbandonedBodyRead =
-            static state => ((BufferedStreamReader)state).FailAbandonedBodyRead();
+        private static readonly WaitCallback s_failAbandonedRead =
+            static state => ((BufferedStreamReader)state).FailAbandonedRead();
 
         // Cached: a method group conversion allocates a delegate per call in C# 9.
         private static readonly LineParser<long> s_parseChunkSizeLine = ParseChunkSizeLine;
@@ -53,30 +53,30 @@ namespace TurboHTTP.Transport.Http1
         private int _end;
         private int _disposed;
         private bool _inBody; // set once by the reading flow (BeginBody), which hands it on through its awaits
-        private Task<int> _raceRead;
 
-        // Body phase (#345, #656): every pending body read is raced, without a per-read Task,
-        // closure or TaskCompletionSource, against its token and against Dispose. This reader is
-        // the IValueTaskSource of the race; the reading flow owns _bodyReadCore/_bodyReadAwaiter/
-        // _bodyReadToken/_bodyReadRegistration from Idle->Starting until the read's completion,
-        // and _bodyReadState (Interlocked) decides whether the read's completion, the token or
+        // Every pending stream read, of the head (#293) and of the body (#345, #656), is raced,
+        // without a per-read Task, closure or TaskCompletionSource (#120), against its token and
+        // against Dispose. This reader is
+        // the IValueTaskSource of the race; the reading flow owns _readCore/_readAwaiter/
+        // _readToken/_readRegistration from Idle->Starting until the read's completion,
+        // and _readState (Interlocked) decides whether the read's completion, the token or
         // Dispose wins. Starting/Pending also mean "a read owns the reader": a second read is
         // refused (#639) and Dispose leaves the buffers to the GC (#656).
-        private ManualResetValueTaskSourceCore<int> _bodyReadCore;
-        private ConfiguredValueTaskAwaitable<int>.ConfiguredValueTaskAwaiter _bodyReadAwaiter;
-        private CancellationToken _bodyReadToken;
-        private CancellationTokenRegistration _bodyReadRegistration;
-        private Action _onBodyReadCompleted;
-        private int _bodyReadState;
+        private ManualResetValueTaskSourceCore<int> _readCore;
+        private ConfiguredValueTaskAwaitable<int>.ConfiguredValueTaskAwaiter _readAwaiter;
+        private CancellationToken _readToken;
+        private CancellationTokenRegistration _readRegistration;
+        private Action _onReadCompleted;
+        private int _readState;
 
-        // Written by whichever of AbandonBodyRead/Dispose wins the Pending->Abandoned CAS, before it
-        // queues FailAbandonedBodyRead (the queue publishes it).
-        private bool _bodyReadAbandonedByDispose;
+        // Written by whichever of AbandonRead/Dispose wins the Pending->Abandoned CAS, before it
+        // queues FailAbandonedRead (the queue publishes it).
+        private bool _readAbandonedByDispose;
 
-        // #369: the abandoned body read's entry in AbandonedSocketIo. Interlocked: AbandonBodyRead
+        // #369: the abandoned read's entry in AbandonedSocketIo. Interlocked: AbandonRead
         // (token callback) stores it, the read's completion swaps in Entry.Ended and ends it;
         // whichever of the two runs second ends the entry.
-        private AbandonedSocketIo.Entry _abandonedBodyRead;
+        private AbandonedSocketIo.Entry _abandonedRead;
 
         // Reader-owned target for large body reads that can be abandoned: an abandoned read must
         // never write into caller memory (often a pooled buffer the caller returns on cancel). Rented
@@ -128,15 +128,7 @@ namespace TurboHTTP.Transport.Http1
             if (Interlocked.Exchange(ref _disposed, 1) != 0)
                 return;
 
-            bool abandon = TryAbandonBodyReadOnDispose();
-
-            // A head read raced against its token (#293) and still pending may never end on Mono
-            // or IL2CPP: its buffer goes to the GC now (as before #1176) rather than waiting for
-            // the token or the socket. Decided once here: a race read that completes after this
-            // check must not turn the release into a pool return while its method still copies.
-            var raceRead = Volatile.Read(ref _raceRead);
-            if (raceRead != null && !raceRead.IsCompleted)
-                abandon = true;
+            bool abandon = TryAbandonReadOnDispose();
 
             // A buffer that goes to the GC is safe at once even while a method still reads it;
             // a pool return waits for the last running method (ExitOperation).
@@ -153,12 +145,9 @@ namespace TurboHTTP.Transport.Http1
             if (Interlocked.Exchange(ref _buffersReleased, 1) != 0)
                 return;
 
-            // A head read (#293) or body read (#345, #656) abandoned on cancellation or dispose may
-            // still write into the reader's buffers: they go to the GC instead of the pool.
-            var raceRead = _raceRead;
-            if (abandon ||
-                (raceRead != null && !raceRead.IsCompleted) ||
-                Volatile.Read(ref _bodyReadState) != BodyReadIdle)
+            // A read abandoned on cancellation or dispose (#293, #345, #656) may still write into the
+            // reader's buffers: they go to the GC instead of the pool.
+            if (abandon || Volatile.Read(ref _readState) != ReadIdle)
             {
                 ByteArrayPool.Abandon(_buffer);
                 ByteArrayPool.Abandon(_bodyBuffer);
@@ -190,12 +179,12 @@ namespace TurboHTTP.Transport.Http1
                 ReleaseBuffers(abandon: false);
         }
 
-        private bool TryAbandonBodyReadOnDispose()
+        private bool TryAbandonReadOnDispose()
         {
-            int state = Volatile.Read(ref _bodyReadState);
-            while (state == BodyReadPending || state == BodyReadStarting)
+            int state = Volatile.Read(ref _readState);
+            while (state == ReadPending || state == ReadStarting)
             {
-                int seen = Interlocked.CompareExchange(ref _bodyReadState, BodyReadAbandoned, state);
+                int seen = Interlocked.CompareExchange(ref _readState, ReadAbandoned, state);
                 if (seen != state)
                 {
                     state = seen;
@@ -204,19 +193,17 @@ namespace TurboHTTP.Transport.Http1
 
                 // A read that was still starting sees Abandoned and fails itself without
                 // touching the stream; a pending one is failed here.
-                if (state == BodyReadPending)
-                    BeginAbandonedBodyRead(byDispose: true);
+                if (state == ReadPending)
+                    BeginAbandonedRead(byDispose: true);
                 return true;
             }
 
-            return state == BodyReadAbandoned;
+            return state == ReadAbandoned;
         }
 
         /// <summary>
         /// Ends the head phase: the final response head was parsed and what follows is its body. From
-        /// here on reads are body reads, raced against a cancellable token without a per-read
-        /// allocation (<see cref="ReadBodyAsync"/>) instead of the head-phase
-        /// <see cref="AbandonableTask"/>. Not called after an interim (1xx) head: another head follows.
+        /// here on the body may be read. Not called after an interim (1xx) head: another head follows.
         /// Call it while no read is running. Idempotent.
         /// </summary>
         internal void BeginBody()
@@ -230,7 +217,7 @@ namespace TurboHTTP.Transport.Http1
         internal static IOException CreateTruncatedMessageException() =>
             new IOException(TruncatedMessage);
 
-        // A body read before BeginBody would run with head-phase cancellation semantics: refuse it.
+        // The bytes after an interim or unfinished head are the next head, not a body.
         private void ThrowIfInHead()
         {
             if (!_inBody)
@@ -388,7 +375,7 @@ namespace TurboHTTP.Transport.Http1
                     // Every body read can be abandoned (token or Dispose, #656), so it targets
                     // reader-owned memory, never the caller's.
                     var bodyBuffer = _bodyBuffer ??= ByteArrayPool.Rent(MaxBodyReadBufferBytes);
-                    int direct = await ReadBodyAsync(
+                    int direct = await ReadStreamAsync(
                         bodyBuffer,
                         Math.Min(count, bodyBuffer.Length),
                         ct).ConfigureAwait(false);
@@ -446,63 +433,43 @@ namespace TurboHTTP.Transport.Http1
         {
             _start = 0;
             _end = 0;
-            return _inBody
-                ? ReadBodyAsync(_buffer, _buffer.Length, ct)
-                : ReadHeadAsync(ct);
-        }
-
-        private async ValueTask<int> ReadHeadAsync(CancellationToken ct)
-        {
-            var read = _stream.ReadAsync(new Memory<byte>(_buffer), ct);
-            if (!ct.CanBeCanceled || read.IsCompleted)
-                return await read.ConfigureAwait(false);
-
-            // Head phase (#293): Mono and IL2CPP may never end a pending socket read after
-            // the token fired and the transport disposed the connection, so the token wins
-            // the race and the read is abandoned. The abandoned read keeps the buffer
-            // (Dispose leaves it to the GC) and its end disposes the stream. The race and Dispose
-            // both observe the read, so a pending one needs its Task.
-            // Published before the await so a concurrent Dispose sees it (Volatile: ARM64).
-            var pending = read.AsTask();
-            Volatile.Write(ref _raceRead, pending);
-            int count = await AbandonableTask.WaitAsync(pending, ct, _stream).ConfigureAwait(false);
-            _raceRead = null;
-            return count;
+            return ReadStreamAsync(_buffer, _buffer.Length, ct);
         }
 
         /// <summary>
-        /// One body-phase read into reader-owned <paramref name="buffer"/> (#345, #656). A read
+        /// One read, of the head or of the body, into reader-owned <paramref name="buffer"/> (#293, #345, #656). A read
         /// that completes synchronously is returned as is. A pending read is raced against its
         /// token (when it can fire) and against <see cref="Dispose"/>: Mono and IL2CPP may never
         /// end a pending socket read after the token fired or the connection was disposed (#293),
         /// so the token or Dispose wins and the read is abandoned. The abandoned read keeps the
         /// reader's buffers out of the pool, its fault is observed and its end disposes the
-        /// stream. Only one body read owns the reader at a time: a second one is refused (#639).
-        /// No allocation beyond the token registration the body source used to make per read.
+        /// stream. Only one read owns the reader at a time: a second one is refused (#639).
+        /// No allocation per read beyond the token registration; the first pending one also creates the
+        /// completion delegate.
         /// </summary>
-        private ValueTask<int> ReadBodyAsync(byte[] buffer, int count, CancellationToken ct)
+        private ValueTask<int> ReadStreamAsync(byte[] buffer, int count, CancellationToken ct)
         {
-            int state = Interlocked.CompareExchange(ref _bodyReadState, BodyReadStarting, BodyReadIdle);
-            if (state == BodyReadAbandoned)
+            int state = Interlocked.CompareExchange(ref _readState, ReadStarting, ReadIdle);
+            if (state == ReadAbandoned)
                 throw CreateAbandonedReadException();
-            if (state != BodyReadIdle)
-                throw new InvalidOperationException("Another HTTP/1.1 body read is already in progress.");
+            if (state != ReadIdle)
+                throw new InvalidOperationException("Another HTTP/1.1 read is already in progress.");
 
             // Full fence above: Dispose either sees Starting (and abandons) or is seen here.
             if (Volatile.Read(ref _disposed) != 0)
             {
-                Interlocked.CompareExchange(ref _bodyReadState, BodyReadIdle, BodyReadStarting);
+                Interlocked.CompareExchange(ref _readState, ReadIdle, ReadStarting);
                 throw CreateAbandonedReadException();
             }
 
             // Owned by this flow until the read completes; set before Pending is published so the
             // winner of the race completes the right operation.
-            _bodyReadCore.Reset();
-            _bodyReadToken = ct;
-            if (Interlocked.CompareExchange(ref _bodyReadState, BodyReadPending, BodyReadStarting) != BodyReadStarting)
+            _readCore.Reset();
+            _readToken = ct;
+            if (Interlocked.CompareExchange(ref _readState, ReadPending, ReadStarting) != ReadStarting)
                 throw CreateAbandonedReadException(); // Dispose won before the stream was touched.
 
-            // From here Dispose may abandon the read at any time; it then fails _bodyReadCore and
+            // From here Dispose may abandon the read at any time; it then fails _readCore and
             // leaves `buffer` to the GC, so starting the stream read below is still safe.
             // A stream that throws synchronously (a closed socket racing the read start) goes
             // through the completed/abandoned paths below like any other fault, so an abandon that
@@ -520,39 +487,39 @@ namespace TurboHTTP.Transport.Http1
             }
 
             if (pending.IsCompleted &&
-                Interlocked.CompareExchange(ref _bodyReadState, BodyReadIdle, BodyReadPending) == BodyReadPending)
+                Interlocked.CompareExchange(ref _readState, ReadIdle, ReadPending) == ReadPending)
             {
-                _bodyReadToken = default;
+                _readToken = default;
                 return pending;
             }
 
-            _bodyReadAwaiter = pending.ConfigureAwait(false).GetAwaiter();
+            _readAwaiter = pending.ConfigureAwait(false).GetAwaiter();
 
-            // A token that already fired runs AbandonBodyRead inline here.
+            // A token that already fired runs AbandonRead inline here.
             if (ct.CanBeCanceled)
-                _bodyReadRegistration = ct.Register(s_abandonBodyRead, this);
-            _bodyReadAwaiter.UnsafeOnCompleted(_onBodyReadCompleted ??= OnBodyReadCompleted);
-            return new ValueTask<int>(this, _bodyReadCore.Version);
+                _readRegistration = ct.Register(s_abandonRead, this);
+            _readAwaiter.UnsafeOnCompleted(_onReadCompleted ??= OnReadCompleted);
+            return new ValueTask<int>(this, _readCore.Version);
         }
 
         private ObjectDisposedException CreateAbandonedReadException() =>
             new ObjectDisposedException(
                 nameof(BufferedStreamReader),
                 Volatile.Read(ref _disposed) != 0
-                    ? "The HTTP/1.1 response body was closed."
-                    : "A body read was abandoned on cancellation.");
+                    ? "The HTTP/1.1 response was closed."
+                    : "A read was abandoned on cancellation.");
 
         // Runs as the read's continuation, so GetResult never blocks (the awaiter pattern `await` uses).
-        private void OnBodyReadCompleted()
+        private void OnReadCompleted()
         {
-            var read = _bodyReadAwaiter;
-            if (Interlocked.CompareExchange(ref _bodyReadState, BodyReadIdle, BodyReadPending) == BodyReadPending)
+            var read = _readAwaiter;
+            if (Interlocked.CompareExchange(ref _readState, ReadIdle, ReadPending) == ReadPending)
             {
                 // Waits only for a token callback that is running right now and lost the race.
-                _bodyReadRegistration.Dispose();
-                _bodyReadRegistration = default;
-                _bodyReadAwaiter = default;
-                _bodyReadToken = default;
+                _readRegistration.Dispose();
+                _readRegistration = default;
+                _readAwaiter = default;
+                _readToken = default;
 
                 int result;
                 try
@@ -561,22 +528,22 @@ namespace TurboHTTP.Transport.Http1
                 }
                 catch (Exception ex)
                 {
-                    _bodyReadCore.SetException(ex);
+                    _readCore.SetException(ex);
                     return;
                 }
 
-                _bodyReadCore.SetResult(result);
+                _readCore.SetResult(result);
                 return;
             }
 
             // Abandoned: the caller already saw the cancellation. Drop the token registration
             // (after Dispose it is the caller's own, possibly long-lived token, whose callback
             // list would otherwise root this reader), observe the outcome and drop the stream,
-            // which can no longer be read in order. _bodyReadToken stays: the queued
-            // FailAbandonedBodyRead may still read it.
-            _bodyReadRegistration.Dispose();
-            _bodyReadRegistration = default;
-            _bodyReadAwaiter = default;
+            // which can no longer be read in order. _readToken stays: the queued
+            // FailAbandonedRead may still read it.
+            _readRegistration.Dispose();
+            _readRegistration = default;
+            _readAwaiter = default;
             try
             {
                 read.GetResult();
@@ -597,57 +564,57 @@ namespace TurboHTTP.Transport.Http1
 
             // The read ended, so the platform no longer holds its socket job: new sockets may be
             // created again (#369).
-            Interlocked.Exchange(ref _abandonedBodyRead, AbandonedSocketIo.Entry.Ended)?.End();
+            Interlocked.Exchange(ref _abandonedRead, AbandonedSocketIo.Entry.Ended)?.End();
         }
 
-        private void AbandonBodyRead()
+        private void AbandonRead()
         {
-            if (Interlocked.CompareExchange(ref _bodyReadState, BodyReadAbandoned, BodyReadPending) != BodyReadPending)
+            if (Interlocked.CompareExchange(ref _readState, ReadAbandoned, ReadPending) != ReadPending)
                 return;
 
-            BeginAbandonedBodyRead(byDispose: false);
+            BeginAbandonedRead(byDispose: false);
         }
 
         // Runs once, on the side that won the Pending->Abandoned CAS.
-        private void BeginAbandonedBodyRead(bool byDispose)
+        private void BeginAbandonedRead(bool byDispose)
         {
-            _bodyReadAbandonedByDispose = byDispose;
+            _readAbandonedByDispose = byDispose;
 
             // Recorded before the caller sees the cancellation, so its next socket waits for this
             // read (#369). A completion that already ran left Entry.Ended: end the entry at once.
             var entry = AbandonedSocketIo.Begin(AbandonedSocketIo.SettleTimeoutOf(_stream));
-            if (Interlocked.CompareExchange(ref _abandonedBodyRead, entry, null) != null)
+            if (Interlocked.CompareExchange(ref _abandonedRead, entry, null) != null)
                 entry.End();
 
             // Not inline: the caller's continuation must not run inside CancellationTokenSource.Cancel.
-            ThreadPool.QueueUserWorkItem(s_failAbandonedBodyRead, this);
+            ThreadPool.QueueUserWorkItem(s_failAbandonedRead, this);
         }
 
-        private void FailAbandonedBodyRead()
+        private void FailAbandonedRead()
         {
-            if (_bodyReadAbandonedByDispose)
+            if (_readAbandonedByDispose)
             {
-                _bodyReadCore.SetException(new ObjectDisposedException(
+                _readCore.SetException(new ObjectDisposedException(
                     nameof(BufferedStreamReader),
-                    "The HTTP/1.1 response body was closed while a read was pending."));
+                    "The HTTP/1.1 response was closed while a read was pending."));
                 return;
             }
 
-            _bodyReadCore.SetException(new OperationCanceledException(
-                "HTTP/1.1 body read was cancelled.",
-                _bodyReadToken));
+            _readCore.SetException(new OperationCanceledException(
+                "HTTP/1.1 read was cancelled.",
+                _readToken));
         }
 
-        int IValueTaskSource<int>.GetResult(short token) => _bodyReadCore.GetResult(token);
+        int IValueTaskSource<int>.GetResult(short token) => _readCore.GetResult(token);
 
-        ValueTaskSourceStatus IValueTaskSource<int>.GetStatus(short token) => _bodyReadCore.GetStatus(token);
+        ValueTaskSourceStatus IValueTaskSource<int>.GetStatus(short token) => _readCore.GetStatus(token);
 
         void IValueTaskSource<int>.OnCompleted(
             Action<object> continuation,
             object state,
             short token,
             ValueTaskSourceOnCompletedFlags flags) =>
-            _bodyReadCore.OnCompleted(continuation, state, token, flags);
+            _readCore.OnCompleted(continuation, state, token, flags);
 
         /// <summary>
         /// Length of a start-line or field line of <paramref name="length"/> bytes without its CRLF or bare

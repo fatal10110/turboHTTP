@@ -1,7 +1,5 @@
 #if NETCOREAPP
 using System;
-using System.Reflection;
-using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
 using NUnit.Framework;
@@ -44,23 +42,9 @@ namespace TurboHTTP.Tests.Transport.Http1
             using var caller = new CancellationTokenSource();
             long unarmed = ThreadAllocations.PerRun(() => Exchange(caller.Token, default));
             long armed = ThreadAllocations.PerRun(() => Exchange(caller.Token, NeverFires));
-            long stateMachines = StateMachineBytes(typeof(Http11Exchange), "AwaitFirstResponseByteAsync") +
-                StateMachineBytes(typeof(BufferedStreamReader), nameof(BufferedStreamReader.EnsureBufferedAsync));
-            long watchdog = armed - unarmed - stateMachines;
 
-            TestContext.WriteLine("[#674][Allocation] exchange unarmed bytes=" + unarmed + " armed bytes=" + armed +
-                " state machines=" + stateMachines + " watchdog=" + watchdog);
-            Assert.AreEqual(0, watchdog, "bytes the armed watchdog adds to a request that has a deadline (#823)");
-        }
-
-        // An async method's state machine is an object only in code compiled without optimization (this harness).
-        private static long StateMachineBytes(Type owner, string method)
-        {
-            var type = owner
-                .GetMethod(method, BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic)
-                .GetCustomAttribute<AsyncStateMachineAttribute>()
-                .StateMachineType;
-            return type.IsValueType ? 0 : ThreadAllocations.PerRun(() => RuntimeHelpers.GetUninitializedObject(type));
+            TestContext.WriteLine("[#674][Allocation] exchange unarmed bytes=" + unarmed + " armed bytes=" + armed);
+            Assert.AreEqual(0, armed - unarmed, "bytes the armed watchdog adds to a request that has a deadline (#823)");
         }
 
         private static void ReadBody(

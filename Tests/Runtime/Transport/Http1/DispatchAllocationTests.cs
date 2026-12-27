@@ -2,7 +2,6 @@
 using System;
 using System.Collections.Concurrent;
 using System.Reflection;
-using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
 using NUnit.Framework;
@@ -51,19 +50,17 @@ namespace TurboHTTP.Tests.Transport.Http1
             Assert.AreEqual(0, longHost - baseline, "bytes a longer proxy host adds: a proxy key is built per request");
         }
 
-        // The bound borrows the source and the timer of the request (#823), so it adds only the two async methods
-        // that run when it is armed; their state machines are objects in this unoptimized build.
+        // The bound borrows the source and the timer of the request (#823), and the exchange waits for the first byte
+        // in its own state machine whether a bound is armed or not (#120).
         [Test]
-        public void ReusedConnectionGet_FirstByteBound_AddsNoTokenSourceOrTimer()
+        public void ReusedConnectionGet_FirstByteBound_AddsNoAllocation()
         {
             long unbounded = DirectBytes(ShortHost, Timeout.InfiniteTimeSpan);
             long bounded = DirectBytes(ShortHost, NeverFires);
-            long stateMachines = StateMachineBytes(typeof(Http11Exchange), "AwaitFirstResponseByteAsync") +
-                StateMachineBytes(typeof(BufferedStreamReader), nameof(BufferedStreamReader.EnsureBufferedAsync));
 
             TestContext.WriteLine("[#823][Allocation] reused direct request, no first-byte bound=" + unbounded +
-                " bound=" + bounded + " state machines=" + stateMachines);
-            Assert.AreEqual(0, bounded - unbounded - stateMachines, "bytes the first-byte bound adds");
+                " bound=" + bounded);
+            Assert.AreEqual(0, bounded - unbounded, "bytes the first-byte bound adds");
         }
 
         private static long DirectBytes(string host, TimeSpan firstByteBound)
@@ -115,16 +112,6 @@ namespace TurboHTTP.Tests.Transport.Http1
                 .GetField("_idleConnections", BindingFlags.NonPublic | BindingFlags.Instance)
                 .GetValue(pool);
             idle.GetOrAdd(key, _ => new IdleConnectionStack()).Push(connection);
-        }
-
-        // An async method's state machine is an object only in code compiled without optimization (this harness).
-        private static long StateMachineBytes(Type owner, string method)
-        {
-            var type = owner
-                .GetMethod(method, BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic)
-                .GetCustomAttribute<AsyncStateMachineAttribute>()
-                .StateMachineType;
-            return type.IsValueType ? 0 : ThreadAllocations.PerRun(() => RuntimeHelpers.GetUninitializedObject(type));
         }
     }
 }
