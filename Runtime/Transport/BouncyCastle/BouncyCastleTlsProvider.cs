@@ -86,7 +86,7 @@ namespace TurboHTTP.Transport.BouncyCastle
         /// (<paramref name="ct"/>), which still applies: the effective bound is the smaller one.
         /// Certificate evaluation runs inside the handshake, on a verifier thread and never on a pool
         /// thread (#923). A cancel or deadline during it abandons the handshake at once like any other;
-        /// the evaluation goes on until its own bound (no revocation check, no network fetch, the platform
+        /// the evaluation goes on until its own bound (no revocation check, no AIA fetch, the platform
         /// verifier call limited by <c>PlatformVerifierLimits</c>, #33, #248) and its verdict is discarded.
         /// </para>
         /// <para>

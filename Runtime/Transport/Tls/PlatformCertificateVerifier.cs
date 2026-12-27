@@ -24,7 +24,10 @@ namespace TurboHTTP.Transport.Tls
     /// <item>It returns <see cref="CertificateVerificationStatus.Trusted"/> only with the path the
     /// platform built (DER, leaf first, anchor last). <see cref="CertificateVerificationResult.Detail"/>
     /// never carries certificate contents or platform error text that could.</item>
-    /// <item>It never fetches from the network. It may throw: any exception is a rejection.</item>
+    /// <item>It never fetches revocation data or anything the server's certificates point to (AIA).
+    /// The one download a platform may do is a root of the OS vendor's own root program (#938,
+    /// Windows); a call that outlasts <see cref="PlatformVerifierLimits.Timeout"/> is a rejection.</item>
+    /// <item>It may throw: any exception is a rejection.</item>
     /// <item>Fail-closed convention (#278): its result starts as a rejection (<c>default</c> is
     /// <see cref="CertificateVerificationStatus.NotVerified"/>), and any native result code it maps
     /// uses 0 for "not set or error", never for success.</item>
