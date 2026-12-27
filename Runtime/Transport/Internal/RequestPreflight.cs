@@ -142,10 +142,14 @@ namespace TurboHTTP.Transport.Internal
             ValidateRequestBeforeConnect(request, secure);
 
             // #825: a direct connection keeps the zone id of a scoped IPv6 literal (RFC 6874 Section 2)
-            // in the pool / HTTP/2 keys and DNS, so fe80::1%en0 and fe80::1%en1 are separate peers and
-            // the address resolves with its scope id; the pool hands TLS the zone-free host. Through a
-            // proxy the proxy dials the target, so the zone (local to this host) is dropped there.
-            var dialHost = proxy == null ? WireHost.ConnectHost(request.Uri, host) : host;
+            // in the pool / HTTP/2 keys and DNS, so fe80::1 on two interfaces is two peers and the
+            // address resolves with its scope id (an interface name as its index); the pool hands TLS the
+            // zone-free host. Through a proxy the proxy dials the target, so the zone (local to this host)
+            // is dropped there.
+            string zoneError = null;
+            var dialHost = proxy == null ? WireHost.ConnectHost(request.Uri, host, out zoneError) : host;
+            if (zoneError != null)
+                throw new UHttpException(new UHttpError(UHttpErrorType.InvalidRequest, zoneError));
 
             context.RecordEvent("TransportStart");
             RecordOmittedRequestTrailers(request, context);

@@ -20,6 +20,9 @@ namespace TurboHTTP.Core.Internal
         internal const string NoALabelMessage =
             "The request host has no valid ASCII (A-label) form and cannot be sent.";
 
+        internal const string InvalidZoneMessage =
+            "The IPv6 zone id of the request host is not 1-64 letters, digits, '-', '.', '_' or '~' and cannot be used.";
+
         internal const string InvalidHostMessage =
             "The request host is not a valid RFC 3986 host (an IP literal, or labels of 1-63 letters, " +
             "digits, '-' or '_' with at most 253 characters in total) and cannot be sent.";
@@ -124,16 +127,20 @@ namespace TurboHTTP.Core.Internal
 
         /// <summary>
         /// The host a direct connection resolves and dials (#825): <paramref name="lookupHost"/>
-        /// (<see cref="LookupHost(Uri, string)"/>), plus the zone id of a scoped IPv6 literal
-        /// (RFC 6874 Section 2: <c>http://[fe80::1%25en0]/</c> dials <c>fe80::1%en0</c>), which
-        /// <c>Dns.GetHostAddressesAsync</c> parses into the address's scope id. The
-        /// zone is local to this host: the wire host (Host, :authority, CONNECT), the TLS reference
-        /// identity, the cleartext policy and proxy bypass matching never see it. A zone that is not
-        /// 1-64 RFC 3986 unreserved characters is dropped (the address is dialled without a scope).
+        /// (<see cref="LookupHost(Uri, string)"/>), plus the zone id of a scoped IPv6 literal as an
+        /// interface index (RFC 6874 Section 2: <c>http://[fe80::1%25en0]/</c> dials <c>fe80::1%4</c>
+        /// where en0 is interface 4), which <c>Dns.GetHostAddressesAsync</c> parses into the address's
+        /// scope id. The zone is local to this host: the wire host (Host, :authority, CONNECT), the TLS
+        /// reference identity, the cleartext policy and proxy bypass matching never see it. A zone that
+        /// is not 1-64 RFC 3986 unreserved characters, or names no interface
+        /// (<see cref="InterfaceZone"/>), returns <see langword="null"/> with <paramref name="error"/>
+        /// set; the address is never dialled without the zone it was given.
         /// </summary>
-        internal static string ConnectHost(Uri uri, string lookupHost)
+        internal static string ConnectHost(Uri uri, string lookupHost, out string error)
         {
             if (uri == null) throw new ArgumentNullException(nameof(uri));
+
+            error = null;
 
             if (uri.HostNameType != UriHostNameType.IPv6 || string.IsNullOrEmpty(lookupHost))
                 return lookupHost;
@@ -141,7 +148,16 @@ namespace TurboHTTP.Core.Internal
             // .NET keeps the zone only in DnsSafeHost (still percent-encoded: "fe80::1%25en0"); Unity
             // Mono's Uri has differed from .NET before, so Host is the fallback.
             var zone = ZoneIdOf(uri.DnsSafeHost) ?? ZoneIdOf(uri.Host);
-            return zone == null ? lookupHost : lookupHost + "%" + zone;
+            if (zone == null)
+                return lookupHost;
+
+            if (!IsValidZoneId(zone))
+            {
+                error = InvalidZoneMessage;
+                return null;
+            }
+
+            return InterfaceZone.TryGetIndex(zone, out var index, out error) ? lookupHost + "%" + index : null;
         }
 
         /// <summary>
@@ -159,7 +175,8 @@ namespace TurboHTTP.Core.Internal
 
         private const int MaxZoneIdLength = 64;
 
-        // The decoded zone id of a host string as Uri returns it, with or without brackets, or null.
+        // The decoded, unchecked zone id of a host string as Uri returns it, with or without brackets, or null
+        // when it has none.
         // RFC 6874 Section 2 writes the delimiter "%25"; Section 4 lets a parser accept a bare '%'.
         private static string ZoneIdOf(string host)
         {
@@ -171,7 +188,6 @@ namespace TurboHTTP.Core.Internal
                 return null;
 
             int end = host[host.Length - 1] == ']' ? host.Length - 1 : host.Length;
-            string zone;
             if (string.CompareOrdinal(host, percent, "%25", 0, 3) == 0)
             {
                 // "%25" is the delimiter (RFC 6874 Section 2, ZoneID = 1*(...)): nothing after it is no zone,
@@ -179,32 +195,35 @@ namespace TurboHTTP.Core.Internal
                 if (percent + 3 >= end)
                     return null;
 
+                var encoded = host.Substring(percent + 3, end - percent - 3);
                 try
                 {
-                    zone = Uri.UnescapeDataString(host.Substring(percent + 3, end - percent - 3));
+                    return Uri.UnescapeDataString(encoded);
                 }
                 catch (UriFormatException)
                 {
-                    return null;
+                    // Still has its '%', so it is no valid zone id.
+                    return encoded;
                 }
             }
-            else
-            {
-                zone = host.Substring(percent + 1, end - percent - 1);
-            }
 
+            return percent + 1 < end ? host.Substring(percent + 1, end - percent - 1) : null;
+        }
+
+        private static bool IsValidZoneId(string zone)
+        {
             if (zone.Length == 0 || zone.Length > MaxZoneIdLength)
-                return null;
+                return false;
 
             foreach (var c in zone)
             {
                 bool unreserved = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
                                   c == '-' || c == '.' || c == '_' || c == '~';
                 if (!unreserved)
-                    return null;
+                    return false;
             }
 
-            return zone;
+            return true;
         }
 
         /// <summary>

@@ -106,9 +106,13 @@ namespace TurboHTTP.WebSocket.Transport
             bool useProxy = proxySettings.IsConfigured && !proxySettings.ShouldBypass(lookupHost, port);
 
             // #1621: only a direct dial keeps the zone id of a scoped IPv6 literal, as the HTTP transport (#825).
+            string zoneError = null;
             string connectHost = useProxy
                 ? WebSocketCleartextGuard.GetProxyLookupHost(proxySettings.ProxyUri)
-                : WireHost.ConnectHost(uri, lookupHost);
+                : WireHost.ConnectHost(uri, lookupHost, out zoneError);
+            if (zoneError != null)
+                throw new WebSocketException(WebSocketError.InvalidRequest, zoneError);
+
             int connectPort = useProxy
                 ? (proxySettings.ProxyUri.IsDefaultPort ? 80 : proxySettings.ProxyUri.Port)
                 : port;

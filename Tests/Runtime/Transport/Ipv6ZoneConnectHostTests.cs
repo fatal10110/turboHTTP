@@ -34,19 +34,20 @@ namespace TurboHTTP.Tests.Transport
         {
             _savedPlatformPolicy = CleartextTrafficPolicy.PlatformPolicy;
             CleartextTrafficPolicy.PlatformPolicy = null;
+            InterfaceZone.Lookup = name => name == "en0" ? 7u : name == "lo" ? 1u : name == "eth0.100" ? 12u : 0u;
         }
 
         [TearDown]
         public void TearDown()
         {
             CleartextTrafficPolicy.PlatformPolicy = _savedPlatformPolicy;
+            InterfaceZone.Lookup = null;
         }
 
-        [TestCase("http://[fe80::1%25en0]:8080/", "fe80::1", "fe80::1%en0")]
-        [TestCase("http://[FE80::0:1%25lo]/", "fe80::1", "fe80::1%lo")]
+        [TestCase("http://[fe80::1%25en0]:8080/", "fe80::1", "fe80::1%7")]
+        [TestCase("http://[FE80::0:1%25lo]/", "fe80::1", "fe80::1%1")]
         [TestCase("http://[fe80::1%2511]/", "fe80::1", "fe80::1%11")]
-        [TestCase("http://[fe80::1%25eth0.100]/", "fe80::1", "fe80::1%eth0.100")]
-        [TestCase("http://[fe80::1%25a%2Fb]/", "fe80::1", "fe80::1")]
+        [TestCase("http://[fe80::1%25eth0.100]/", "fe80::1", "fe80::1%12")]
         [TestCase("http://[fe80::1%25]/", "fe80::1", "fe80::1")]
         [TestCase("http://[2001:db8::1]:8443/", "2001:db8::1", "2001:db8::1")]
         [TestCase("http://[::1]/", "::1", "::1")]
@@ -61,17 +62,10 @@ namespace TurboHTTP.Tests.Transport
 
             Assert.AreEqual(lookup, lookupHost);
             Assert.AreEqual(lookup, WireHost.LookupHost(parsed));
-            Assert.AreEqual(connect, WireHost.ConnectHost(parsed, lookupHost));
+            Assert.AreEqual(connect, WireHost.ConnectHost(parsed, lookupHost, out var zoneError));
+            Assert.IsNull(zoneError);
             StringAssert.DoesNotContain("%", wireHost);
             StringAssert.DoesNotContain("%", HttpAuthority.FromUri(parsed));
-        }
-
-        [Test]
-        public void ConnectHost_DropsOverlongZone()
-        {
-            var parsed = new Uri("http://[fe80::1%25" + new string('a', 65) + "]/");
-
-            Assert.AreEqual("fe80::1", WireHost.ConnectHost(parsed, WireHost.LookupHost(parsed)));
         }
 
         [TestCase("fe80::1%en0", "fe80::1")]
@@ -112,7 +106,7 @@ namespace TurboHTTP.Tests.Transport
             }, Bound);
 
             lock (resolved)
-                CollectionAssert.AreEqual(new[] { "fe80::1%en0" }, resolved);
+                CollectionAssert.AreEqual(new[] { "fe80::1%7" }, resolved);
         }
 
         [Test]
@@ -149,7 +143,7 @@ namespace TurboHTTP.Tests.Transport
 
             Assert.IsNotNull(caught, "the recording TLS provider fails every handshake");
             lock (resolved)
-                CollectionAssert.AreEqual(new[] { "fe80::1%en0" }, resolved);
+                CollectionAssert.AreEqual(new[] { "fe80::1%7" }, resolved);
             lock (tls.Hosts)
                 CollectionAssert.AreEqual(new[] { "fe80::1" }, tls.Hosts);
         }
