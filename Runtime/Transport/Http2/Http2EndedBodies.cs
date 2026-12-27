@@ -4,10 +4,11 @@ using System.Collections.Generic;
 namespace TurboHTTP.Transport.Http2
 {
     /// <summary>
-    /// The streamed responses of one connection that the peer ended before the caller read them, by stream id
-    /// (#406). They left <see cref="Http2ActiveStreams"/>, but what they buffer still counts against the
-    /// connection's budget, so the stall scan has to find them. The entries are weak: a response the caller
-    /// dropped is still collected, and its finalizer releases the body. Any thread.
+    /// The streamed responses of one connection that ended, completely or with a failure (a peer reset, a stream
+    /// error), before the caller read them, by stream id (#406). They left <see cref="Http2ActiveStreams"/>, but
+    /// what they buffer still counts against the connection's budget, so the stall scan has to find them. The
+    /// entries are weak: a response the caller dropped is still collected, and its finalizer releases the body. Any
+    /// thread.
     /// </summary>
     internal sealed class Http2EndedBodies
     {

@@ -57,7 +57,7 @@ namespace TurboHTTP.Transport.Http2
         // Stream management
         private readonly Http2ActiveStreams _activeStreams;
 
-        /// <summary>The streamed bodies the peer ended before they were read (#406).</summary>
+        /// <summary>The streamed bodies that ended, completely or with a failure, before they were read (#406).</summary>
         internal Http2EndedBodies EndedBodies { get; } = new Http2EndedBodies();
 
         // Entries in _activeStreams (OpenStreamCount), Interlocked: raised before a stream is added and lowered

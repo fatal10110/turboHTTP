@@ -484,10 +484,11 @@ namespace TurboHTTP.Transport.Http2
         }
 
         /// <summary>
-        /// Bodies the peer already ended are kept however long they stay unread, unless they are what holds the
-        /// connection window back while a stream is open: then the ones nobody read for the stall timeout are
-        /// dropped, the oldest first and only until credit is granted again. Without this, unread responses the
-        /// caller neither reads nor disposes would stop every later response on the connection for good (#406).
+        /// Bodies that already ended, completely or with a failure, are kept however long they stay unread, unless
+        /// they are what holds the connection window back while a stream is open: then the ones nobody read for the
+        /// stall timeout are dropped, the oldest first and only until credit is granted again. Without this, unread
+        /// responses the caller neither reads nor disposes would stop every later response on the connection for
+        /// good (#406).
         /// </summary>
         private void ReleaseStalledEndedBodies(long nowTick, long stallTimeoutMs)
         {

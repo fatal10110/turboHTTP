@@ -141,6 +141,39 @@ namespace TurboHTTP.Tests.Transport.Http2
             await DisposeAllAsync(unread);
         });
 
+        /// <summary>
+        /// The same when the server reset the unread responses: what arrived before the reset stays readable, so it
+        /// stays buffered. The reader of a dropped one still learns of the reset, not of the stall.
+        /// </summary>
+        [Test]
+        public void UnreadResetResponses_OverTheConnectionBuffer_HoldBackAnotherOnlyUntilTheStallTimeout() => AssertAsync.Run(async () =>
+        {
+            using var cts = new CancellationTokenSource(30000);
+            using var server = await ScriptedHttp2Server.StartAsync(cts.Token);
+            var other = await OpenAsync(server, "/other", cts.Token);
+            var unread = await FillUnreadAsync(server, UnreadOverBudget, OverBudgetBytes, endStream: false, cts.Token);
+            await AssertHeldBackAsync(server, other, cts.Token);
+            for (int i = 0; i < unread.Count; i++)
+                await server.WriteResetAsync(other.StreamId + 2 * (i + 1), Http2ErrorCode.InternalError, cts.Token);
+            await server.SyncAsync(2, cts.Token);
+            Assert.AreEqual(1, server.Client.OpenStreamCount, "only the other response is still open");
+
+            server.Client.ScanForStalledStreams(Http2MonotonicClock.GetTimestamp());
+            await server.SyncAsync(3, cts.Token);
+            Assert.AreEqual(0, server.ConnectionSendWindow, "nothing is dropped before the stall timeout");
+
+            server.Client.ScanForStalledStreams(PastTheStallTimeout(server.Client));
+
+            await AssertDownloadCompletesAsync(server, other, cts.Token);
+            await AssertResetAsync(unread[0], cts.Token);
+            for (int i = 1; i < unread.Count; i++)
+            {
+                await ReadExactlyAsync(unread[i], OverBudgetBytes, cts.Token);
+                await AssertResetAsync(unread[i], cts.Token);
+            }
+            await DisposeAllAsync(unread);
+        });
+
         [Test]
         public void UnreadEndedResponses_OverTheConnectionBuffer_DisposingOneLetsAnotherContinue() => AssertAsync.Run(async () =>
         {
@@ -230,6 +263,15 @@ namespace TurboHTTP.Tests.Transport.Http2
         {
             var error = await ScenarioAssert.ThrowsAsync<UHttpException>(ReadToEndAsync(response, ct), "a dropped body");
             Assert.AreEqual(UHttpErrorType.Timeout, error.HttpError.Type, "the reader learns why its body was dropped");
+        }
+
+        /// <summary>The next read reports the reset at once: no data is left before it.</summary>
+        private static async Task AssertResetAsync(UHttpStreamingResponse response, CancellationToken ct)
+        {
+            var error = await ScenarioAssert.ThrowsAsync<UHttpException>(
+                ReadExactlyAsync(response, 1, ct), "a body the server reset");
+            Assert.AreEqual(UHttpErrorType.NetworkError, error.HttpError.Type);
+            StringAssert.Contains("RST_STREAM", error.HttpError.Message);
         }
 
         private static async Task<List<UHttpStreamingResponse>> FillUnreadAsync(

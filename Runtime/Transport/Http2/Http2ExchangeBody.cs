@@ -582,14 +582,19 @@ namespace TurboHTTP.Transport.Http2
 
             _queue.Complete();
             SettleTrailers(HttpHeaders.Empty, null);
+            TrackEndedBody();
+        }
 
-            if (_isStreamed && Volatile.Read(ref _bufferedBytes) > 0)
-            {
-                _connection.EndedBodies.Add(_streamId, _stream);
-                // A cleanup or a detach that ran in between removed nothing: both mark the body disposed first.
-                if (_source.IsDisposed)
-                    UntrackEndedBody();
-            }
+        // Last in Complete and Fault: the stall scan may abort the body as soon as it is recorded (#406).
+        private void TrackEndedBody()
+        {
+            if (!_isStreamed || Volatile.Read(ref _bufferedBytes) <= 0)
+                return;
+
+            _connection.EndedBodies.Add(_streamId, _stream);
+            // A cleanup or a detach that ran in between removed nothing: both mark the body disposed first.
+            if (_source.IsDisposed)
+                UntrackEndedBody();
         }
 
         private void UntrackEndedBody()
@@ -629,6 +634,8 @@ namespace TurboHTTP.Transport.Http2
             _source.FaultError = error;
             _queue.Complete(error);
             SettleTrailers(null, error);
+            // What arrived before the failure stays readable, so it stays buffered until the caller reads or disposes it.
+            TrackEndedBody();
         }
 
         /// <summary>
@@ -673,24 +680,26 @@ namespace TurboHTTP.Transport.Http2
             Http2MonotonicClock.HasElapsedMilliseconds(LastConsumptionTick, nowTick, timeoutMs);
 
         /// <summary>
-        /// Drops a body that arrived to its end and whose buffered data nobody read for the stall timeout; the
-        /// reader gets the stall error (#406). For the stall scan of a connection whose buffer budget is used up:
-        /// otherwise such a body is kept until the caller reads or disposes it. The caller holds a lease.
+        /// Drops a body that ended, completely or with a failure, and whose buffered data nobody read for the stall
+        /// timeout (#406). The reader gets the failure that ended the body, or the stall error when it had arrived
+        /// completely. For the stall scan of a connection whose buffer budget is used up: otherwise such a body is
+        /// kept until the caller reads or disposes it. The caller holds a lease.
         /// </summary>
         internal void AbortEndedBodyIfStalled(long nowTick, long stallTimeoutMs)
         {
             lock (_cleanupGate)
             {
                 if (_source.IsDisposed ||
-                    Volatile.Read(ref _terminalState) != TerminalStateCompleted ||
+                    !HasEnded ||
                     !IsUnreadSince(nowTick, stallTimeoutMs))
                 {
                     return;
                 }
 
-                // In this order, and all before the buffers go: a reader that finds the queue empty then gets the stall
-                // error instead of taking a cut body for a whole one.
-                _source.FaultError = Http2Connection.CreateStallTimeoutError(stallTimeoutMs);
+                // In this order, and all before the buffers go: a reader that finds the queue empty then gets the
+                // error instead of taking a cut body for a whole one. Fault set FaultError before the body was recorded.
+                if (Volatile.Read(ref _terminalState) == TerminalStateCompleted)
+                    _source.FaultError = Http2Connection.CreateStallTimeoutError(stallTimeoutMs);
                 _source.MarkDisposed();
                 Volatile.Write(ref _terminalState, TerminalStateAborted);
             }

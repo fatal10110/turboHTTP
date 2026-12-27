@@ -162,9 +162,10 @@ namespace TurboHTTP.Core
         /// <summary>
         /// HTTP/2 only: seconds an HTTP/2 connection waits without progress before it gives up: a buffered response
         /// body the consumer stopped reading is aborted, and a frame write the peer stopped accepting
-        /// fails the whole connection with a network error. A body that was already received to its end is
-        /// aborted only when the unread data of the connection exceeds <see cref="MaxConnectionBufferedBytes"/>
-        /// and so holds back other responses. Default 60.
+        /// fails the whole connection with a network error. A body that already ended, because it was
+        /// received completely or because the server reset it, is aborted only when the unread data of the
+        /// connection exceeds <see cref="MaxConnectionBufferedBytes"/> and so holds back other responses.
+        /// Default 60.
         /// </summary>
         public int Http2StallTimeoutSeconds
         {
