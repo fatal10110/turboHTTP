@@ -25,10 +25,6 @@ namespace TurboHTTP.Transport.Http2
         /// <summary>Records the task of one <see cref="AwaitProbeAsync"/> call.</summary>
         partial void TraceWaiter(Task probe, CancellationToken ct, Task wait);
 
-        /// <summary>Enclose the callback that links the deadline of a PING to the connection token.</summary>
-        partial void TraceDeadlineRegisters(CancellationToken connectionToken);
-        partial void TraceDeadlineRegistered(CancellationToken connectionToken);
-
 #if UNITY_INCLUDE_TESTS
         private static readonly ConditionalWeakTable<object, Http2Connection.CallbackTrace> s_waitCallbacks =
             new ConditionalWeakTable<object, Http2Connection.CallbackTrace>();
@@ -39,7 +35,7 @@ namespace TurboHTTP.Transport.Http2
         // Under its own lock: the waits still pending, and the ones that ended since the last call.
         private readonly List<ProbeWait> _waits = new List<ProbeWait>();
 
-        // One probe at a time registers its deadline (GetOrStartProbe).
+        // The callback that links the deadline of a PING to the connection token. One probe at a time (GetOrStartProbe).
         private readonly Http2Connection.CallbackTrace _deadlineCallback = new Http2Connection.CallbackTrace();
 
         static partial void TraceWait(Task probe, CancellationToken ct, string at, Task waitsFor, object cancelled)
@@ -68,12 +64,6 @@ namespace TurboHTTP.Transport.Http2
                 _waits.Add(traced);
             }
         }
-
-        partial void TraceDeadlineRegisters(CancellationToken connectionToken) =>
-            _deadlineCallback.BeforeRegistration(connectionToken);
-
-        partial void TraceDeadlineRegistered(CancellationToken connectionToken) =>
-            _deadlineCallback.AfterRegistration(connectionToken);
 
         // Whichever comes first creates the record: the callback may run before the wait is traced.
         private static Http2Connection.CallbackTrace CallbackOf(object cancelled) =>

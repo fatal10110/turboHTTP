@@ -43,14 +43,22 @@ namespace TurboHTTP.Tests.Transport.Http2
             });
         }
 
+        // A runtime may run the callbacks of a token in any order (Mono reuses freed slots). The callback that is
+        // registered after the delay started stands for one that runs out of the order of registration.
         [Test]
-        public void ReleaseState_NamesTheDelayCallbackThatBlocksCancel()
+        public void ReleaseState_NamesTheDelayCallbackThatBlocksCancel([Values] bool registeredWhenTheDelayStarts)
         {
             AssertAsync.Run(async () =>
             {
                 using var cts = new CancellationTokenSource(10000);
                 using var entered = new ManualResetEventSlim();
                 using var release = new ManualResetEventSlim();
+                var delayToken = CancellationToken.None;
+                void RegisterBlockingCallback() => delayToken.Register(() =>
+                {
+                    entered.Set();
+                    release.Wait(10000);
+                });
                 var (conn, serverStream, _) = await CreateInitializedConnectionAsync(cts.Token,
                     testTuning: new Http2Connection.TestTuning
                     {
@@ -58,11 +66,9 @@ namespace TurboHTTP.Tests.Transport.Http2
                         {
                             if (delay == LoopPingInterval)
                             {
-                                ct.Register(() =>
-                                {
-                                    entered.Set();
-                                    release.Wait(10000);
-                                });
+                                delayToken = ct;
+                                if (registeredWhenTheDelayStarts)
+                                    RegisterBlockingCallback();
                             }
 
                             return Task.Delay(delay, ct);
@@ -73,6 +79,8 @@ namespace TurboHTTP.Tests.Transport.Http2
                 await TestWait.UntilAsync(() => LoopWaits(conn, "keep-alive", "waits for its delay")
                         && LoopWaits(conn, "maintenance", "waits for its delay"),
                     "the timer loops do not wait");
+                if (!registeredWhenTheDelayStarts)
+                    RegisterBlockingCallback();
                 StringAssert.Contains("keep-alive (begin=none, end=none)", conn.DescribeReleaseStateForTest());
 
                 var disposing = new Thread(() => conn.Dispose()) { IsBackground = true };

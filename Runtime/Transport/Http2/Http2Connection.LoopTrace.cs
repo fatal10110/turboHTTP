@@ -15,18 +15,12 @@ namespace TurboHTTP.Transport.Http2
         partial void TraceMaintenance(string at, Task waitsFor = null);
         partial void TraceKeepAlive(string at, Task waitsFor = null);
 
-        /// <summary>After every stream read that <c>Http2ReadTrace.TraceWait</c> saw waiting.</summary>
+        /// <summary>After every stream read that <c>Http2TraceExtensions.TraceWait</c> saw waiting.</summary>
         partial void TraceReadEnded();
 
         /// <summary>Registers a callback on the connection token that only records that it ran.</summary>
         partial void TraceCallbacksOf(CancellationToken connectionToken);
 
-        /// <summary>
-        /// Right before and right after <paramref name="loop"/> starts its delay, so that <c>CallbackTrace</c>
-        /// encloses the callback the delay registers on the connection token.
-        /// </summary>
-        partial void TraceDelayStarts(string loop, CancellationToken connectionToken);
-        partial void TraceDelayStarted(string loop, CancellationToken connectionToken);
         partial void TraceCancelBegins();
         partial void TraceCancelReturned(Exception callbackFailure);
 
@@ -65,18 +59,6 @@ namespace TurboHTTP.Transport.Http2
             _readWaits = false;
             _readLoopTrace.SetUntimed("reads and handles frames");
         }
-
-        partial void TraceDelayStarts(string loop, CancellationToken connectionToken) =>
-            DelayCallbackOf(loop).BeforeRegistration(connectionToken);
-
-        partial void TraceDelayStarted(string loop, CancellationToken connectionToken) =>
-            DelayCallbackOf(loop).AfterRegistration(connectionToken);
-
-        private CallbackTrace DelayCallbackOf(string loop) =>
-            loop == "maintenance" ? _maintenanceDelayCallback
-            : loop == "keep-alive" ? _keepAliveDelayCallback
-            : loop == "idle close" ? _idleCloseDelayCallback
-            : throw new ArgumentOutOfRangeException(nameof(loop), loop, "no such loop");
 
         partial void TraceCallbacksOf(CancellationToken connectionToken) =>
             connectionToken.Register(
@@ -162,36 +144,50 @@ namespace TurboHTTP.Transport.Http2
 
         /// <summary>
         /// Begin and end of one callback on the connection token, each with its thread (#1719): a begin without an end
-        /// names the callback, or the continuation it runs inline, in which <c>Cancel</c> is still running. A callback
-        /// the runtime registers (a delay, a linked source) is enclosed by two registrations of our own: a token runs
-        /// what one thread registered in reverse order, so the later one runs right before it and the earlier one
-        /// right after it. ReleaseState_NamesTheDelayCallbackThatBlocksCancel checks that order on each runtime. A pair
-        /// stays registered after its delay elapsed, until the loop starts the next one: it then encloses nothing.
+        /// names the callback, or the continuation it runs inline, in which <c>Cancel</c> is still running. What the
+        /// runtime registers itself (a delay, a linked source) cannot record that. It gets a token of its own from
+        /// <see cref="Enclose"/> instead, which one callback of ours on the connection token cancels: begin and end
+        /// then hold in whatever order a runtime runs the callbacks of a token.
         /// Not traced, because they are registered per read or per frame: what the transport stream registers for a
         /// pending read or write, and the wait for the write lock.
         /// </summary>
         internal sealed class CallbackTrace
         {
-            private static readonly Action<object> s_begins = static state => ((CallbackTrace)state).Begins();
-            private static readonly Action<object> s_ends = static state => ((CallbackTrace)state).Ends();
-
-            // Only the loop that owns the delay touches the registrations.
-            private CancellationTokenRegistration _before;
-            private CancellationTokenRegistration _after;
+            // Only the loop (or the probe) that owns the delay touches these two.
+            private CancellationTokenRegistration _registration;
+            private CancellationTokenSource _enclosed;
             // 0: not reached. Written by the thread that cancels.
             private volatile int _beganOn;
             private volatile int _endedOn;
 
-            internal void BeforeRegistration(CancellationToken token)
+            /// <summary>
+            /// A token that is cancelled inside a traced callback on <paramref name="token"/>, for one delay. It stays
+            /// registered after that delay elapsed, until the next call; begin and end then enclose nothing.
+            /// </summary>
+            internal CancellationToken Enclose(CancellationToken token)
             {
-                // Waits at most for a callback of ours, which only stores a thread id.
-                _before.Dispose();
-                _after.Dispose();
-                _after = token.Register(s_ends, this, useSynchronizationContext: false);
+                // The previous delay elapsed. Waits at most for a cancel that reaches no waiting delay any more.
+                _registration.Dispose();
+                _enclosed?.Dispose();
+
+                var enclosed = new CancellationTokenSource();
+                _enclosed = enclosed;
+                _registration = token.Register(() => Run(enclosed), useSynchronizationContext: false);
+                return enclosed.Token;
             }
 
-            internal void AfterRegistration(CancellationToken token) =>
-                _before = token.Register(s_begins, this, useSynchronizationContext: false);
+            private void Run(CancellationTokenSource enclosed)
+            {
+                Begins();
+                try
+                {
+                    enclosed.Cancel();
+                }
+                finally
+                {
+                    Ends();
+                }
+            }
 
             internal void Begins() => _beganOn = Environment.CurrentManagedThreadId;
 
@@ -205,8 +201,12 @@ namespace TurboHTTP.Transport.Http2
     }
 
 #if UNITY_INCLUDE_TESTS
-    internal static class Http2ReadTrace
+    internal static class Http2TraceExtensions
     {
+        /// <summary>The token for a delay on <paramref name="token"/> whose callback <paramref name="trace"/> records.</summary>
+        internal static CancellationToken EnclosedBy(this CancellationToken token, Http2Connection.CallbackTrace trace) =>
+            trace.Enclose(token);
+
         /// <summary>
         /// Passes <paramref name="read"/> on and records it only when it has to wait: most reads complete at once, and
         /// a record per read is what #2000 measured.

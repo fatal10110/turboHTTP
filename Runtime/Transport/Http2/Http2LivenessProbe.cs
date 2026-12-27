@@ -235,10 +235,12 @@ namespace TurboHTTP.Transport.Http2
             Task send = null;
             try
             {
-                TraceDeadlineRegisters(ct);
-                using (var deadlineCts = CancellationTokenSource.CreateLinkedTokenSource(ct))
+                using (var deadlineCts = CancellationTokenSource.CreateLinkedTokenSource(ct
+#if UNITY_INCLUDE_TESTS
+                    .EnclosedBy(_deadlineCallback)
+#endif
+                    ))
                 {
-                    TraceDeadlineRegistered(ct);
                     // The deadline starts before the write: a peer that stopped reading can block the
                     // write itself once the socket buffers are full.
                     var deadline = Task.Delay(_timeout, deadlineCts.Token);

@@ -432,9 +432,11 @@ namespace TurboHTTP.Transport.Http2
             {
                 while (!ct.IsCancellationRequested)
                 {
-                    TraceDelayStarts("maintenance", ct);
-                    var delay = _timerDelay(_maintenanceInterval, ct);
-                    TraceDelayStarted("maintenance", ct);
+                    var delay = _timerDelay(_maintenanceInterval, ct
+#if UNITY_INCLUDE_TESTS
+                        .EnclosedBy(_maintenanceDelayCallback)
+#endif
+                        );
                     TraceMaintenance("waits for its delay", delay);
                     await delay.ConfigureAwait(false);
                     TraceMaintenance("does its work");

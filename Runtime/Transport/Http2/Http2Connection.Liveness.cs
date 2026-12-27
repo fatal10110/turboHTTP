@@ -58,9 +58,11 @@ namespace TurboHTTP.Transport.Http2
             {
                 while (!ct.IsCancellationRequested)
                 {
-                    TraceDelayStarts("keep-alive", ct);
-                    var delay = _timerDelay(_pingInterval, ct);
-                    TraceDelayStarted("keep-alive", ct);
+                    var delay = _timerDelay(_pingInterval, ct
+#if UNITY_INCLUDE_TESTS
+                        .EnclosedBy(_keepAliveDelayCallback)
+#endif
+                        );
                     TraceKeepAlive("waits for its delay", delay);
                     await delay.ConfigureAwait(false);
                     if (TryStopKeepAlive())
