@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Runs an already built Linux standalone (x86_64, Mono) test player of TurboHTTP's PlayMode suite headless and
+# Runs an already built Linux standalone (x86_64, Mono or IL2CPP) test player of TurboHTTP's PlayMode suite headless and
 # reports its results (#404, #411). Build the player with build-linux-test-player.sh (#1524); it carries the
 # device-results callback: it logs TURBOHTTP_DEVICE_RUN started tests=<n> before the first test, TURBOHTTP_DEVICE_TEST
 # per test, TURBOHTTP_DEVICE_FAIL per failure and TURBOHTTP_DEVICE_RUN finished total=.. passed=.. failed=..

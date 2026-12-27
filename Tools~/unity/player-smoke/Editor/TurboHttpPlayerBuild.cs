@@ -1,7 +1,7 @@
 // Editor half of Tools~/unity/build-player.sh, copied to the throwaway project's
 // Assets/TurboHttpSmoke/Editor/ (Assembly-CSharp-Editor). Run with
 //   -executeMethod TurboHttpPlayerBuild.Build -smokeTarget <target> -smokeOutput <path> -smokeBouncyCastle 0|1
-//     [-smokeArch arm64|x86_64]   (Android only: x86_64 is for the emulators; default arm64)
+//     [-smokeArch arm64|armv7|x86_64]   (Android only: x86_64 is for the emulators; default arm64)
 //     [-smokeStripping Disabled|Low|Medium|High]   (default High for IL2CPP, Disabled for Mono)
 // It sets the scripting backend and managed stripping level for the target, checks that the
 // TURBOHTTP_BOUNCYCASTLE define matches the request (the script writes it into ProjectSettings
@@ -42,7 +42,8 @@ public static class TurboHttpPlayerBuild
         var target = Arg("-smokeTarget");
         var output = Arg("-smokeOutput");
         var bouncyCastle = Arg("-smokeBouncyCastle") == "1";
-        var x86_64 = Arg("-smokeArch") == "x86_64";
+        var smokeArch = Arg("-smokeArch");
+        var x86_64 = smokeArch == "x86_64";
         var strippingArg = Arg("-smokeStripping");
 
         BuildTarget buildTarget;
@@ -103,7 +104,8 @@ public static class TurboHttpPlayerBuild
         if (buildTarget == BuildTarget.Android)
         {
             PlayerSettings.SetApplicationIdentifier(group, "com.turbohttp.playersmoke");
-            PlayerSettings.Android.targetArchitectures = x86_64 ? AndroidArchitecture.X86_64 : AndroidArchitecture.ARM64;
+            PlayerSettings.Android.targetArchitectures = x86_64 ? AndroidArchitecture.X86_64
+                : smokeArch == "armv7" ? AndroidArchitecture.ARMv7 : AndroidArchitecture.ARM64;
             // The --network rows open sockets from Assembly-CSharp: never depend on Unity's INTERNET auto-detection.
             PlayerSettings.Android.forceInternetPermission = true;
             // As run-device-tests.sh: emulator images (x86_64) get GLES (API 23-25 lack GLES3, Vulkan froze the

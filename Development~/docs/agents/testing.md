@@ -320,7 +320,7 @@ A release candidate adds the certification matrix (item 8): the Win64 standalone
    The device-only test project (`UNITY_DEVICE_TEST_PROJECT`, never `run-tests.sh`'s `UNITY_TEST_PROJECT`)
    opts into cleartext and points `TMPDIR` at the app cache; neither touches the package. The player
    smoke runs next to it: `'./Tools~/unity/build-player.sh' --target android-il2cpp [--bouncycastle] --run
-   [--serial <id>] [--arch arm64|x86_64] [--network]` checks the device on adb first (`--arch` defaults
+   [--serial <id>] [--arch arm64|armv7|x86_64] [--network]` checks the device on adb first (`--arch` defaults
    to its ABI, so an emulator serial gets an x86_64 APK), builds, installs (`adb install -r`),
    force-stops, wakes the screen (exit 2 on a lock screen it cannot dismiss), launches
    `UnityPlayerActivity` and polls logcat for the aggregate marker (`TURBOHTTP_SMOKE_WAIT_S`, default
@@ -445,7 +445,7 @@ A release candidate adds the certification matrix (item 8): the Win64 standalone
    (`results-StandaloneOSX-<backend>-<ts>.xml`, the `standalone-macos` cell).
    `run-tests.sh --platform StandaloneWindows64 --backend Mono|IL2CPP` (#404) writes
    `results-StandaloneWindows64-<backend>-<ts>.xml`, which fills `standalone-windows`; a Linux player's
-   `results.xml` (item 7) takes `--set target=StandaloneLinux64 --set backend=Mono`.
+   `results.xml` (item 7) takes `--set target=StandaloneLinux64 --set backend=<Mono|IL2CPP>`.
    It writes `TestResults~/unity-platform-matrix.json` (gitignored; `--out` elsewhere) and prints a
    summary for the PR or journal. The runners' file names give each row its target, backend,
    stripping, arch and API level; anything else takes `--set key=value` (an iOS simulator
@@ -460,11 +460,11 @@ A release candidate adds the certification matrix (item 8): the Win64 standalone
    without all of them reads `incomplete`, not `pass` (a `--filter` run certifies nothing). Its unit
    tests (`Tools~/unity/test_platform_matrix.py`) run in `check.sh --full`. CI does not build the matrix: it has no Unity license (#188).
 
-7. **Linux standalone player (Mono, #423, #1524).** Build it with one command from a clean checkout:
-   `UNITY_PATH=<2022.3 editor with Linux Build Support (Mono)> './Tools~/unity/build-linux-test-player.sh'
-   [--out <dir>] [--filter <regex>] [--category <name>] [--integration]`. The Test Runner builds the player in its
+7. **Linux standalone player (Mono, #423, #1524; IL2CPP, #1968).** Build it with one command from a clean checkout:
+   `UNITY_PATH=<2022.3 editor with Linux Build Support (Mono) or (IL2CPP)> './Tools~/unity/build-linux-test-player.sh'
+   [--backend Mono|IL2CPP] [--out <dir>] [--filter <regex>] [--category <name>] [--integration]`. The Test Runner builds the player in its
    own project (`UNITY_LINUX_TEST_PROJECT`, default `<cache>/linux-testproj`) with `TURBOHTTP_BOUNCYCASTLE`,
-   incremental GC off, stripping Disabled and the results callback that quits the player, and does not run it.
+   incremental GC off, stripping Disabled (Mono, the default) or High (IL2CPP) and the results callback that quits the player, and does not run it.
    `--out` (default `~/.cache/turbohttp/linux-test-player`) receives `TurboHttpTests.x86_64` and its data folder;
    the script prints the run command. From WSL it takes a Windows `Unity.exe` too (exit 5 on an interop outage).
    It exits 2 when the build fails or the built player still has incremental GC on, 3 without Unity or the module.

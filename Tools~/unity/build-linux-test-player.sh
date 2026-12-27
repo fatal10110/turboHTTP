@@ -1,18 +1,20 @@
 #!/usr/bin/env bash
-# Builds TurboHTTP's PlayMode suite as a Linux x86_64 Mono test player (#1524) for run-linux-player-tests.sh: the
-# Unity Test Runner builds the player of a throwaway test project that consumes a synced copy of this package, WITHOUT
-# running it. The player has BouncyCastle in (TURBOHTTP_BOUNCYCASTLE), incremental GC off (with it on, the 2022.3 Mono
-# player dies with SIGSEGV in the garbage collector), stripping Disabled, and the results callback that quits it.
+# Builds TurboHTTP's PlayMode suite as a Linux x86_64 test player, Mono or IL2CPP (#1524, #1968), for
+# run-linux-player-tests.sh: the Unity Test Runner builds the player of a throwaway test project that consumes a synced
+# copy of this package, WITHOUT running it. The player has BouncyCastle in (TURBOHTTP_BOUNCYCASTLE), incremental GC off (with it on, the 2022.3 Mono
+# player dies with SIGSEGV in the garbage collector) and the results callback that quits it. --backend picks the
+# scripting backend, as in run-tests.sh: Mono (default; stripping Disabled) or IL2CPP (stripping High).
 #
 #   UNITY_PATH=<Unity 2022.3 editor binary> \
-#     Tools~/unity/build-linux-test-player.sh [--out <dir>] [--filter <regex>] [--category <name>] [--integration]
+#     Tools~/unity/build-linux-test-player.sh [--backend Mono|IL2CPP] [--out <dir>] [--filter <regex>] [--category <name>] [--integration]
 #       [--with-unitask[=local]]
 #
 # --with-unitask (#1644) builds the UniTask adapters and their tests into the player, from the pinned commit
 # (Tools~/ci/unitask_pin.py; =local for an editor host without git, as run-tests.sh). The build fails when the project
 # resolved another commit, and run-linux-player-tests.sh then fails (4) when no UniTask adapter test ran.
-# The editor needs Linux Build Support (Mono). From WSL it may be a Windows Unity.exe, which builds under
-# %LOCALAPPDATA%\turbohttp; --out is always a path of this shell. --out (default ~/.cache/turbohttp/linux-test-player)
+# The editor needs Linux Build Support (Mono) or (IL2CPP); a Windows editor cross-compiles IL2CPP with the toolchain
+# package it adds to the project itself (com.unity.toolchain.win-x86_64-linux-x86_64). From WSL it may be a Windows
+# Unity.exe, which builds under %LOCALAPPDATA%\turbohttp; --out is always a path of this shell. --out (default ~/.cache/turbohttp/linux-test-player)
 # receives TurboHttpTests.x86_64 and its data folder; an earlier player of that name there is removed before the
 # build, so a failed build leaves no player to run. --filter '!<full test name>' excludes a test; separate several
 # filters with ';'. Env: UNITY_LINUX_TEST_PROJECT (default <cache>/linux-testproj), UNITY_LINUX_PACKAGE_COPY (default
@@ -27,10 +29,11 @@ repo="$(cd "$(dirname "$0")/../.." && pwd)"
 . "$repo/Tools~/unity/wsl-interop.sh"
 # shellcheck source=Tools~/unity/test-player-project.sh
 . "$repo/Tools~/unity/test-player-project.sh"
-out_dir=""; filter=""; category=""; integration=0; unitask=0
-usage() { echo "usage: $0 [--out dir] [--filter regex] [--category name] [--integration] [--with-unitask[=local]]" >&2; exit 2; }
+backend=Mono; out_dir=""; filter=""; category=""; integration=0; unitask=0
+usage() { echo "usage: $0 [--backend Mono|IL2CPP] [--out dir] [--filter regex] [--category name] [--integration] [--with-unitask[=local]]" >&2; exit 2; }
 while [ $# -gt 0 ]; do
   case "$1" in
+    --backend) [ $# -ge 2 ] || usage; backend="$2"; shift 2 ;;
     --out) [ $# -ge 2 ] || usage; out_dir="$2"; shift 2 ;;
     --filter) [ $# -ge 2 ] || usage; filter="$2"; shift 2 ;;
     --category) [ $# -ge 2 ] || usage; category="$2"; shift 2 ;;
@@ -40,15 +43,17 @@ while [ $# -gt 0 ]; do
     *) usage ;;
   esac
 done
+case "$backend" in Mono|IL2CPP) ;; *) usage ;; esac
 if [ "$category" = ExternalNetwork ]; then integration=1; fi
 
 unity="${UNITY_PATH:-}"
 if [ -z "$unity" ] || [ ! -x "$unity" ]; then
-  echo "UNITY_UNAVAILABLE: set UNITY_PATH to a Unity $(cat "$repo/Tools~/ci/unity-version") editor binary with Linux Build Support (Mono)"
+  echo "UNITY_UNAVAILABLE: set UNITY_PATH to a Unity $(cat "$repo/Tools~/ci/unity-version") editor binary with Linux Build Support ($backend)"
   exit 3
 fi
-if ! test_player_engine LinuxStandaloneSupport; then
-  echo "UNITY_UNAVAILABLE: Linux Build Support (Mono) not installed for $unity"
+variation="$(printf '%s' "$backend" | tr '[:upper:]' '[:lower:]')"
+if ! test_player_engine "LinuxStandaloneSupport/Variations/linux64_player_development_$variation"; then
+  echo "UNITY_UNAVAILABLE: Linux Build Support ($backend) not installed for $unity"
   exit 3
 fi
 
@@ -82,7 +87,7 @@ PY
 mkdir -p "$proj/Assets/Editor"
 cat > "$proj/Assets/Editor/TurboHttpLinuxTestBuild.cs" <<'CS'
 // Written by Tools~/unity/build-linux-test-player.sh. Linux test-player settings for the Unity Test Runner
-// (#1524): Mono, incremental GC off, no stripping, build to TURBOHTTP_LINUX_OUT without running the player, then
+// (#1524, #1968): the backend of TURBOHTTP_LINUX_BACKEND (Mono: no stripping; IL2CPP: High), incremental GC off, build to TURBOHTTP_LINUX_OUT without running the player, then
 // exit the editor with 0 only if the build reached the last post-process step (the shell script also requires the
 // "Build Finished, Result: Success" log line and the built player).
 using System;
@@ -111,15 +116,19 @@ public class TurboHttpLinuxTestBuild : ITestPlayerBuildModifier, IPostBuildClean
 
     public BuildPlayerOptions ModifyOptions(BuildPlayerOptions options)
     {
-        PlayerSettings.SetScriptingBackend(NamedBuildTarget.Standalone, ScriptingImplementation.Mono2x);
-        PlayerSettings.SetManagedStrippingLevel(NamedBuildTarget.Standalone, ManagedStrippingLevel.Disabled);
+        bool il2cpp = Environment.GetEnvironmentVariable("TURBOHTTP_LINUX_BACKEND") == "IL2CPP";
+        var stripping = il2cpp ? ManagedStrippingLevel.High : ManagedStrippingLevel.Disabled;
+        PlayerSettings.SetScriptingBackend(NamedBuildTarget.Standalone,
+            il2cpp ? ScriptingImplementation.IL2CPP : ScriptingImplementation.Mono2x);
+        PlayerSettings.SetManagedStrippingLevel(NamedBuildTarget.Standalone, stripping);
         PlayerSettings.gcIncremental = false;
         options.options &= ~(BuildOptions.AutoRunPlayer | BuildOptions.ConnectToHost);
         options.locationPathName = Environment.GetEnvironmentVariable("TURBOHTTP_LINUX_OUT");
         s_Built = true;
         s_PostProcessed = false;
-        Debug.Log("TURBOHTTP_LINUX_BUILD target=" + options.target + " backend=Mono incrementalGc="
-            + PlayerSettings.gcIncremental + " unity=" + Application.unityVersion + " out=" + options.locationPathName);
+        Debug.Log("TURBOHTTP_LINUX_BUILD target=" + options.target + " backend="
+            + PlayerSettings.GetScriptingBackend(NamedBuildTarget.Standalone) + " stripping=" + stripping
+            + " incrementalGc=" + PlayerSettings.gcIncremental + " unity=" + Application.unityVersion + " out=" + options.locationPathName);
         return options;
     }
 
@@ -138,13 +147,14 @@ log="$cache/unity-build-linux-player-$(date +%Y%m%d-%H%M%S).log"
 export TURBOHTTP_LINUX_OUT
 TURBOHTTP_LINUX_OUT="$(topath "$stage/$name")"
 # A Windows Unity.exe started from WSL sees only the variables listed in WSLENV.
-export WSLENV="${WSLENV:+$WSLENV:}TURBOHTTP_LINUX_OUT"
+export TURBOHTTP_LINUX_BACKEND="$backend"
+export WSLENV="${WSLENV:+$WSLENV:}TURBOHTTP_LINUX_OUT:TURBOHTTP_LINUX_BACKEND"
 args=(-batchmode -projectPath "$(topath "$proj")" -runTests -testPlatform StandaloneLinux64
       -buildTarget Linux64 -logFile "$(topath "$log")")
 [ -n "$filter" ] && args+=(-testFilter "$filter")
 [ -n "$category" ] && args+=(-testCategory "$category")
 
-echo "build-linux-test-player: building -> $stage (log $log)"
+echo "build-linux-test-player: building $backend -> $stage (log $log)"
 # A Unity.exe that did not start from WSL (no log written) is retried, then exit 5 (wsl-interop.sh, #355).
 wsl_unity_launch build-linux-test-player "$log" "$unity" "${args[@]}"
 code="$unity_code"

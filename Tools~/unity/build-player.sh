@@ -6,7 +6,7 @@
 #   UNITY_PATH=<Unity 2022.3 editor binary> \
 #     Tools~/unity/build-player.sh --target win64-mono|win64-il2cpp|android-il2cpp [--stripping Disabled|Low|Medium|High]
 #       [--bouncycastle] [--background] [--network]
-#     Tools~/unity/build-player.sh --target android-il2cpp [--bouncycastle] --run [--serial <adb serial>] [--arch arm64|x86_64] [--network] [--suspend]
+#     Tools~/unity/build-player.sh --target android-il2cpp [--bouncycastle] --run [--serial <adb serial>] [--arch arm64|armv7|x86_64] [--network] [--suspend]
 #     Tools~/unity/build-player.sh --target android-il2cpp [--bouncycastle] --apk <built APK> [--serial <adb serial>] [--network] [--suspend]
 #
 # The project gets Tools~/unity/player-smoke/ as Assets/TurboHttpSmoke/; the smoke itself has no .asmdef
@@ -34,9 +34,10 @@
 # High with --network is the #450 gate: its tls-sslstream row fails when the linker strips what
 # SslStream's configuration init creates by reflection. Windows players are started
 # with -batchmode -nographics. Android --run (#325) checks that one device is on adb before the build
-# (--serial picks one of several, an emulator too; --arch defaults to the device's ABI, else arm64), then
+# (--serial picks one of several, an emulator too; --arch defaults to the device's ABI, else arm64; armv7 on an
+# arm64 phone runs as a 32-bit process, #1257), then
 # installs the APK (adb install -r), force-stops it, wakes the screen (fails on a lock screen it cannot
-# dismiss: a OnePlus freezes an app behind it), launches UnityPlayerActivity and polls logcat for the
+# dismiss: a OnePlus freezes an app behind it), launches its launcher activity and polls logcat for the
 # aggregate marker (TURBOHTTP_SMOKE_WAIT_S, default 300 s; ends early when the player is gone without one).
 # Logcat is kept as <build dir>/logcat.txt. --apk runs an APK built earlier instead of building. Each adb
 # call is bounded and retried (an interop outage from WSL as in wsl-interop.sh). --network asks the
@@ -90,7 +91,7 @@ repo="$(cd "$(dirname "$0")/../.." && pwd)"
 target=""; stripping=""; bouncycastle=0; background=0; run=0; network=0; suspend=0; serial=""; arch=""; apk=""
 usage="usage: $0 --target win64-mono|win64-il2cpp|android-il2cpp [--stripping Disabled|Low|Medium|High]
        [--bouncycastle] [--background] [--network]
-       [--run] [--serial <adb serial>] [--arch arm64|x86_64] [--apk <built APK>] [--suspend]   (the last five: android-il2cpp)"
+       [--run] [--serial <adb serial>] [--arch arm64|armv7|x86_64] [--apk <built APK>] [--suspend]   (the last five: android-il2cpp)"
 while [ $# -gt 0 ]; do
   case "$1" in
     --target|--stripping|--serial|--arch|--apk)
@@ -134,7 +135,7 @@ stripping="${stripping:-$strip_default}"
 if [ "$target" != android-il2cpp ] && { [ "$run" = 1 ] || [ -n "$arch" ]; }; then
   echo "build-player: --run, --serial, --arch and --apk apply to --target android-il2cpp (Windows players always run)" >&2; exit 2
 fi
-case "$arch" in ""|arm64|x86_64) ;; *) echo "build-player: --arch arm64|x86_64" >&2; exit 2 ;; esac
+case "$arch" in ""|arm64|armv7|x86_64) ;; *) echo "build-player: --arch arm64|armv7|x86_64" >&2; exit 2 ;; esac
 if [ "$target" = android-il2cpp ] && [ "$network" = 1 ] && [ "$run" = 0 ]; then
   echo "build-player: --network on android-il2cpp needs --run (the rows run on the device)" >&2; exit 2
 fi
@@ -409,8 +410,9 @@ if [ "$run" = 1 ]; then
     abi="${abi%%[[:space:]]*}"
     case "$abi" in
       arm64-v8a) arch=arm64 ;;
+      armeabi-v7a) arch=armv7 ;;
       x86_64) arch=x86_64 ;;
-      *) echo "build-player: device ABI '$abi' is neither arm64-v8a nor x86_64; pass --arch" >&2; exit 2 ;;
+      *) echo "build-player: device ABI '$abi' is none of arm64-v8a, armeabi-v7a and x86_64; pass --arch" >&2; exit 2 ;;
     esac
     echo "build-player: device ABI $abi: building --arch $arch"
   fi
@@ -573,9 +575,17 @@ if [ "$run" = 1 ]; then
     frozen_s=$((SECONDS - freeze_t0))
     echo "build-player: --suspend: thawed $pkg_id (pid $freeze_pid, kill -CONT) after $frozen_s s frozen"
   }
+  # Prints the component to launch: Unity 6 projects use UnityPlayerGameActivity by default, older ones
+  # UnityPlayerActivity, which is also assumed when the device does not answer (Android before 7).
+  launcher_component() {
+    local out
+    out="$(adbr shell cmd package resolve-activity --brief -c android.intent.category.LAUNCHER "$pkg_id")" || out=""
+    out="$(printf '%s\n' "$out" | tr -d '\r' | grep -E "^$pkg_id/" | tail -n 1)" || true
+    echo "${out:-$pkg_id/com.unity3d.player.UnityPlayerActivity}"
+  }
   # Installs APK $1, launches it, waits for the aggregate marker, keeps logcat in $2 and checks it (fail=1).
   android_run() {
-    local apk_file="$1" logcat="$2" rc out deadline gone=0 suspended=0 extra=()
+    local apk_file="$1" logcat="$2" rc out deadline component gone=0 suspended=0 extra=()
     adbr install -r "$(topath "$apk_file")" >/dev/null || adb_failed "$?" "install -r $apk_file"
     if [ "$suspend" = 1 ]; then
       # Without these traps bash may go on after a Ctrl-C that the foreground command handled by exiting.
@@ -592,6 +602,7 @@ if [ "$run" = 1 ]; then
         "(Developer options > Stay awake); an app behind the lock screen may be frozen (#325)" >&2
       exit 2
     fi
+    component="$(launcher_component)"
     adbr logcat -c >/dev/null || adb_failed "$?" "logcat -c"
     if [ "$network" = 1 ]; then
       h2_prepare
@@ -605,7 +616,7 @@ if [ "$run" = 1 ]; then
       fi
     fi
     [ "$suspend" = 1 ] && extra+=(--es turbohttp_smoke_suspend 1)
-    out="$(adbr shell am start -W -n "$pkg_id/com.unity3d.player.UnityPlayerActivity" ${extra[@]+"${extra[@]}"})" ||
+    out="$(adbr shell am start -W -n "$component" ${extra[@]+"${extra[@]}"})" ||
       adb_failed "$?" "am start"
     case "$out" in *Error*) echo "build-player: am start failed: $out" >&2; exit 2 ;; esac
     echo "build-player: installed and launched $pkg_id on ${serial:-the adb device}; waiting for TURBOHTTP_SMOKE"
@@ -625,7 +636,7 @@ if [ "$run" = 1 ]; then
         suspend_thaw
         # A launcher intent brings the existing task back to the front, as tapping the app icon does.
         out="$(adbr shell am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER \
-          -n "$pkg_id/com.unity3d.player.UnityPlayerActivity")" || adb_failed "$?" "am start (resume)"
+          -n "$component")" || adb_failed "$?" "am start (resume)"
         case "$out" in *Error*) echo "build-player: am start (resume) failed: $out" >&2; exit 2 ;; esac
         echo "build-player: --suspend: $pkg_id back in the foreground; waiting for the row"
         gone=0
@@ -676,7 +687,7 @@ fi
 work="${UNITY_SMOKE_DIR:-$cache/player-smoke}"
 proj="$work/testproj"; pkg="$work/package"
 variant="$target"
-[ "$arch" = x86_64 ] && variant="$target-x86_64"
+case "$arch" in armv7|x86_64) variant="$target-$arch" ;; esac
 # A non-default level is in the name, so its build directory never passes for the default one.
 if [ -n "$explicit_stripping" ] && [ "$stripping" != "$strip_default" ]; then
   variant="$variant-$(printf '%s' "$stripping" | tr '[:upper:]' '[:lower:]')"
@@ -762,6 +773,12 @@ case "$target" in
   win64-mono) managed="$out/TurboHttpSmoke_Data/Managed" ;;
   *) managed="$stripped" ;;
 esac
+# Unity 6.7 writes the linker output to one folder per CPU architecture; every build here has one architecture.
+if ! ls "$managed"/*.dll >/dev/null 2>&1; then
+  for d in "$managed"/*/; do
+    if ls "$d"*.dll >/dev/null 2>&1; then managed="${d%/}"; break; fi
+  done
+fi
 
 toolchain=0
 if [ "$code" != 0 ] && [ "$target" = win64-il2cpp ] &&

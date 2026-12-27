@@ -17,6 +17,15 @@ namespace TurboHTTP.Tests.Transport.Http2
         private const int MaxFrameSize = Http2Constants.DefaultMaxFrameSize;
         private const int MaxBlockBytes = 64 * 1024;
 
+        /// <summary>Late finalizers of earlier tests' undisposed bodies must not shift a pool delta (#582).</summary>
+        [SetUp]
+        public void DrainFinalizers()
+        {
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+            GC.Collect();
+        }
+
         [Test]
         public void Block_IsJoinedInFrameOrder_WithTheOpeningFramesFlags()
         {
