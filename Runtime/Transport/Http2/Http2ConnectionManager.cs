@@ -215,6 +215,14 @@ namespace TurboHTTP.Transport.Http2
         }
 
         /// <summary>
+        /// True when a request for this route neither looks for an HTTP/2 connection nor claims or awaits a dial: the
+        /// origin last negotiated another protocol than h2, or requires HTTP/1.1 (#707). A published HTTP/2
+        /// connection ends the first case.
+        /// </summary>
+        internal bool IsKnownHttp11(RouteKey route) =>
+            _nonHttp2Origins.ContainsKey(route) || RequiresHttp11(route);
+
+        /// <summary>
         /// For a request that found no connection for this route and holds no extra-dial claim, i.e.
         /// the route is cold (#736; for a tunnel the caller establishes the CONNECT tunnel, #1180). Returns
         /// null with <paramref name="coldDial"/> set when the caller is

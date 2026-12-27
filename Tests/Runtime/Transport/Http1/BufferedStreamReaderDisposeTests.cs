@@ -91,7 +91,7 @@ namespace TurboHTTP.Tests.Transport.Http1
         }
 
         [Test]
-        public void Dispose_DuringLineRead_DefersTheReturnUntilTheLineIsDecoded()
+        public void Dispose_DuringLineRead_KeepsTheBufferOutOfThePool()
         {
             AssertAsync.Run(async () =>
             {
@@ -111,12 +111,16 @@ namespace TurboHTTP.Tests.Transport.Http1
                 long activeBefore = ByteArrayPool.GetDiagnostics().ActiveCount;
                 reader = new BufferedStreamReader(stream);
                 returnsBefore = ByteArrayPool.GetDiagnostics().ReturnCount;
+                long abandonsBefore = ByteArrayPool.GetDiagnostics().AbandonCount;
 
-                var line = await reader.ReadLineAsync(CancellationToken.None, 8192);
+                // The head read fails like a body read that Dispose overtakes (#656, #120).
+                Assert.IsInstanceOf<ObjectDisposedException>(
+                    await CaptureAsync(() => reader.ReadLineAsync(CancellationToken.None, 8192).AsTask()));
 
                 Assert.AreEqual(0, returnedWhileReading,
                     "Dispose returned the reader's buffer while the stream read still wrote into it");
-                Assert.AreEqual("HTTP/1.1 200 OK", line);
+                Assert.AreEqual(1, ByteArrayPool.GetDiagnostics().AbandonCount - abandonsBefore,
+                    "the buffer the read wrote into goes to the GC");
                 Assert.AreEqual(activeBefore, ByteArrayPool.GetDiagnostics().ActiveCount,
                     "the reader's buffer (and the line accumulator) are released once the read ends");
 
@@ -124,6 +128,36 @@ namespace TurboHTTP.Tests.Transport.Http1
                 Assert.AreEqual(activeBefore, ByteArrayPool.GetDiagnostics().ActiveCount);
                 Assert.IsInstanceOf<ObjectDisposedException>(
                     await CaptureAsync(() => reader.ReadLineAsync(CancellationToken.None, 8192).AsTask()));
+            });
+        }
+
+        [Test]
+        public void Dispose_DuringLineDecoding_DefersTheReturnUntilTheLineIsDecoded()
+        {
+            AssertAsync.Run(async () =>
+            {
+                var reader = new BufferedStreamReader(
+                    new MemoryStream(Encoding.ASCII.GetBytes("HTTP/1.1 200 OK\r\n"), writable: false));
+                var before = ByteArrayPool.GetDiagnostics();
+                long returnedWhileDecoding = -1;
+
+                var line = await reader.ReadLinesAsync<string>(
+                    null,
+                    (ref string state, byte[] source, int offset, int length, int maxLength) =>
+                    {
+                        reader.Dispose();
+                        returnedWhileDecoding = ByteArrayPool.GetDiagnostics().ReturnCount - before.ReturnCount;
+                        state = Encoding.ASCII.GetString(source, offset, length);
+                        return true;
+                    },
+                    CancellationToken.None,
+                    8192);
+
+                Assert.AreEqual(0, returnedWhileDecoding, "Dispose returned the buffer while a line was decoded from it");
+                Assert.AreEqual("HTTP/1.1 200 OK\r\n", line);
+                var after = ByteArrayPool.GetDiagnostics();
+                Assert.AreEqual(1, after.ReturnCount - before.ReturnCount, "the read's exit returns the buffer once");
+                Assert.AreEqual(0, after.AbandonCount - before.AbandonCount);
             });
         }
 
@@ -174,8 +208,9 @@ namespace TurboHTTP.Tests.Transport.Http1
                     Assert.AreEqual(activeBefore, after.ActiveCount,
                         "Dispose released the reader's buffer at once");
 
+                    // Dispose settled the read (#120): the later cancel changes nothing.
                     cts.Cancel();
-                    Assert.IsInstanceOf<OperationCanceledException>(await CaptureAsync(() => lineTask));
+                    Assert.IsInstanceOf<ObjectDisposedException>(await CaptureAsync(() => lineTask));
 
                     var end = ByteArrayPool.GetDiagnostics();
                     Assert.AreEqual(after.ReturnCount, end.ReturnCount, "the read's exit releases nothing again");

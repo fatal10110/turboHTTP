@@ -84,6 +84,10 @@ not one defect: 14054 B at 6452794, 14230 B before #1193, about 14600 B from #11
 the unarmed retry connection) and about 14890 B from #1196 or #1198 (the proxy decided per dispatch; not split
 further). Reducing it again is #120. Re-record only for a growth that is understood like this, and say so in the PR.
 
+It was re-recorded on 2026-12-27 (#120), because later work had brought the gated HTTP/1.1 rows from about 14900 B
+down to about 7900 B, so the old values no longer caught a regression. Other builds ran on that machine (see
+`load_average`): its allocation figures are exact, its latencies are not a reference for `--gate-latency`.
+
 The in-Unity counterpart is `Tests/Runtime/Performance/StreamingBenchmarks.cs`: HTTP/1.1 only, budgets checked
 against references measured in the same run (advisory unless `TURBOHTTP_BENCH_GATE_LATENCY=1`).
 

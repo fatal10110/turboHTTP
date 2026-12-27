@@ -29,8 +29,9 @@ namespace TurboHTTP.Tests.Transport
     {
         // The measured value. 5,960 B before #1956, when six nested async methods waited for the response.
         private const long Http2BudgetBytes = 5224;
-        // The measured value. 9,040 B before #1956.
-        private const long Http11BudgetBytes = 8816;
+        // The measured value. 9,040 B before #1956; 8,816 B while a pending head read was raced through a Task and the
+        // first attempt had an async method of its own (#120).
+        private const long Http11BudgetBytes = 7392;
 
         [Test]
         public void Http2_WarmRequest_StaysWithinBudget() => AssertWithinBudget(http2: true, Http2BudgetBytes);
