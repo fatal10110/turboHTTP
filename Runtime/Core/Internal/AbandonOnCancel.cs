@@ -11,9 +11,9 @@ namespace TurboHTTP.Core.Internal
     /// resource it works on, and then usually ends (a socket stream keeps its descriptor open until
     /// then, #384); <see cref="WaitAsync(Task, CancellationToken, IDisposable)"/> attaches an observer before
     /// returning so that fault never surfaces as <see cref="TaskScheduler.UnobservedTaskException"/>
-    /// (#172), and records it in <see cref="AbandonedSocketIo"/>, which holds back the next socket until it
-    /// ended (#369). It lives in Core so the WebSocket handshake reads (#226/#345), which may not reference
-    /// Transport, race their reads the same way; Transport keeps <c>AbandonableTask</c> as a forwarder.
+    /// (#172), and records it in <see cref="AbandonedSocketIo"/>, which on IL2CPP holds back the next socket
+    /// until it ended (#369, #531). It lives in Core so the WebSocket handshake reads (#226/#345), which may not
+    /// reference Transport, race their reads the same way; Transport keeps <c>AbandonableTask</c> as a forwarder.
     /// </summary>
     internal static class AbandonOnCancel
     {
@@ -81,7 +81,7 @@ namespace TurboHTTP.Core.Internal
         /// <summary>
         /// The cancel-wins branch of both <c>WaitAsync</c> overloads: the still-running operation
         /// (a socket read, handshake or connect) is observed, its resource disposed once it ends, and
-        /// it is recorded in <see cref="AbandonedSocketIo"/> until it ends, so no new socket is created
+        /// on IL2CPP it is recorded in <see cref="AbandonedSocketIo"/> until it ends, so no new socket is created
         /// while IL2CPP's I/O selector may still hold its job under a descriptor number the new socket
         /// could reuse (#369).
         /// </summary>

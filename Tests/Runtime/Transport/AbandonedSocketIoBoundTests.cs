@@ -34,9 +34,14 @@ namespace TurboHTTP.Tests.Transport
         }
 
         [Test]
-        public void ProductionBound_IsOneSecond_AndNothingCanSetIt()
+        public void ProductionBound_IsOneSecondOnIl2CppOnly_AndNothingCanSetIt()
         {
-            Assert.AreEqual(TimeSpan.FromSeconds(1), AbandonedSocketIo.SettleTimeout);
+            Assert.AreEqual(TimeSpan.FromSeconds(1), AbandonedSocketIo.Il2CppSettleTimeout);
+#if ENABLE_IL2CPP && !UNITY_EDITOR
+            Assert.AreEqual(AbandonedSocketIo.Il2CppSettleTimeout, AbandonedSocketIo.SettleTimeout);
+#else
+            Assert.AreEqual(TimeSpan.Zero, AbandonedSocketIo.SettleTimeout, "only IL2CPP players have the gate (#531)");
+#endif
 
             const BindingFlags AnyStatic = BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
             foreach (var property in typeof(AbandonedSocketIo).GetProperties(AnyStatic))
@@ -76,9 +81,9 @@ namespace TurboHTTP.Tests.Transport
             }
         }
 
-        // The connector production uses: no test bound reaches it, so it waits for the production one.
+        // The connect of an IL2CPP player: there the default connector passes this bound, elsewhere the test does.
         [Test]
-        public void DefaultConnector_OperationNeverEnds_ConnectsAtTheProductionBound()
+        public void Il2CppConnect_OperationNeverEnds_ConnectsAtTheIl2CppBound()
         {
             var operation = new TaskCompletionSource<int>();
             var listener = new TcpListener(IPAddress.Loopback, 0);
@@ -94,10 +99,16 @@ namespace TurboHTTP.Tests.Transport
                         ((IPEndPoint)listener.LocalEndpoint).Port,
                         Timeout.InfiniteTimeSpan,
                         new HappyEyeballsOptions(),
-                        CancellationToken.None);
+                        CancellationToken.None,
+#if ENABLE_IL2CPP && !UNITY_EDITOR
+                        connector: null);
+#else
+                        static (address, port, ct) => HappyEyeballsConnector.ConnectEndpointAsync(
+                            address, port, AbandonedSocketIo.Il2CppSettleTimeout, ct));
+#endif
 
                     await HoldBoundAssert.ReleasedNotBeforeTheBoundAsync(
-                        sinceStart, AbandonedSocketIo.SettleTimeout, () => connect.IsCompleted, "the default connector");
+                        sinceStart, AbandonedSocketIo.Il2CppSettleTimeout, () => connect.IsCompleted, "the IL2CPP connect");
                     using var socket = await connect;
                     Assert.IsTrue(socket.Connected);
                     Assert.AreEqual(1, AbandonedSocketIo.PendingCount, "the operation is still pending");
@@ -131,7 +142,8 @@ namespace TurboHTTP.Tests.Transport
         public void WaitForSettled_NothingAbandoned_AllocatesNothing()
         {
             long bytes = ThreadAllocations.PerRun(
-                static () => AbandonedSocketIo.WaitForSettledAsync(CancellationToken.None));
+                static () => AbandonedSocketIo.WaitForSettledAsync(
+                    CancellationToken.None, AbandonedSocketIo.Il2CppSettleTimeout));
 
             TestContext.WriteLine("[#1957][Allocation] gate with nothing abandoned=" + bytes);
             Assert.AreEqual(0, bytes);
