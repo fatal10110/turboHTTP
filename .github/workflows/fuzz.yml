@@ -93,14 +93,28 @@ jobs:
           path: ~/.nuget/packages
           key: nuget-fuzz-${{ hashFiles('Tools~/ci/Shadow.props', 'Tools~/fuzz/TurboHTTP.Fuzz.csproj') }}
 
+      # A run that finds the pinned source in the cache does not need raw.githubusercontent.com (#1985).
+      - name: Cache libfuzzer-dotnet.cc
+        id: driver
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/libfuzzer-dotnet/libfuzzer-dotnet.cc
+          key: libfuzzer-dotnet-${{ env.LIBFUZZER_DOTNET_COMMIT }}-${{ env.LIBFUZZER_DOTNET_SHA256 }}
+
       - name: Install SharpFuzz and libfuzzer-dotnet
+        env:
+          DRIVER_CACHE_HIT: ${{ steps.driver.outputs.cache-hit }}
         run: |
           dotnet tool install --global SharpFuzz.CommandLine --version "$SHARPFUZZ_VERSION"
           mkdir -p "$RUNNER_TEMP/libfuzzer-dotnet"
           cd "$RUNNER_TEMP/libfuzzer-dotnet"
-          # A transient 5xx or a connection failure is retried; a lasting one still fails the step (#1963).
-          curl -sSfL --retry 5 --retry-all-errors -o libfuzzer-dotnet.cc \
-            "https://raw.githubusercontent.com/Metalnem/libfuzzer-dotnet/$LIBFUZZER_DOTNET_COMMIT/libfuzzer-dotnet.cc"
+          # Downloaded only on a cache miss. A transient 5xx or a connection failure is retried; a lasting
+          # one still fails the step (#1963).
+          if [ "$DRIVER_CACHE_HIT" != true ]; then
+            curl -sSfL --retry 5 --retry-all-errors -o libfuzzer-dotnet.cc \
+              "https://raw.githubusercontent.com/Metalnem/libfuzzer-dotnet/$LIBFUZZER_DOTNET_COMMIT/libfuzzer-dotnet.cc"
+          fi
+          # Checked on every run: after a cache hit and after a download.
           echo "$LIBFUZZER_DOTNET_SHA256  libfuzzer-dotnet.cc" | sha256sum -c -
           clang -O2 -fsanitize=fuzzer libfuzzer-dotnet.cc -o libfuzzer-dotnet
           echo "LIBFUZZER_DOTNET=$PWD/libfuzzer-dotnet" >> "$GITHUB_ENV"
