@@ -107,7 +107,7 @@ namespace TurboHTTP.Transport.Internal
 
     /// <summary>
     /// The one mapping of HTTP/1.1 failures to the error model, shared by the dispatch path
-    /// (<see cref="RawSocketTransport.MapDispatchAttemptFailure"/>), the response body source and the
+    /// (<see cref="DispatchFailureMapper.MapDispatchAttemptFailure"/>), the response body source and the
     /// CONNECT reply reader (#669). Timeout and caller-cancellation decisions stay with each caller,
     /// which knows its own tokens.
     /// </summary>

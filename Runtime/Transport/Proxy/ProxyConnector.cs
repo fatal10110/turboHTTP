@@ -19,8 +19,8 @@ namespace TurboHTTP.Transport.Proxy
     /// The connection side of an HTTP proxy hop (#826): the forward-proxy connection, the CONNECT
     /// tunnel with its TLS session and pool key, the Basic proxy authentication of both (RFC 9110
     /// sections 9.3.6 and 11.7, RFC 7617); how each mode writes the request is a <see cref="ProxyHop"/>. Routing (HTTP/2
-    /// hand-off, HTTP/1.1 dispatch with the stale retry) and the error mapping stay in
-    /// <see cref="RawSocketTransport"/>. <c>Proxy-Authorization</c> is built here only, from
+    /// hand-off, HTTP/1.1 dispatch with the stale retry) is in <see cref="ProxyDispatcher"/>, the error mapping in
+    /// <see cref="DispatchFailureMapper"/>. <c>Proxy-Authorization</c> is built here only, from
     /// <see cref="ProxySettings.Credentials"/>, and goes on the proxy hop only: never inside a tunnel
     /// (CLAUDE.md section 3).
     /// </summary>

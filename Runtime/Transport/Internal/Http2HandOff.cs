@@ -148,7 +148,7 @@ namespace TurboHTTP.Transport.Internal
 
         /// <summary>
         /// Before <paramref name="request"/> joins a connection another request dialed: a request that could
-        /// not be sent again after a connection failure (<see cref="RawSocketTransport.ShouldRetryH2Request"/>)
+        /// not be sent again after a connection failure (<see cref="Http2ReplayPolicy.ShouldRetryH2Request"/>)
         /// waits until the peer acknowledged our SETTINGS, so a peer that turns out not to speak HTTP/2 costs
         /// only the request that dialed it (#714). Returns false when the connection failed first: nothing was
         /// sent, and the caller looks for another one. Every other request returns true at once.
