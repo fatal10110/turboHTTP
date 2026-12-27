@@ -50,6 +50,7 @@ namespace TurboHTTP.Core
         // Set by every setter, even when it assigns the default value (#184, #521), so IsDefault()
         // means "never configured", not "equal to the defaults".
         private bool _explicitlySet;
+        private bool _streamingSendBufferBytesSet;
 
         /// <summary>HTTP/1.1 only: largest buffered request body, or first read of a streamed one that is ready without waiting, sent together with its headers in one write. Default 32 KiB. Must be positive.</summary>
         public int SmallBufferedRequestThresholdBytes
@@ -62,16 +63,31 @@ namespace TurboHTTP.Core
             }
         }
 
-        /// <summary>HTTP/1.1 and HTTP/2: chunk size for sending a streamed request body. Default 32 KiB. Must be positive.</summary>
+        /// <summary>
+        /// HTTP/1.1 and HTTP/2: most bytes of a streamed request body read and sent at a time. HTTP/1.1 also
+        /// sends a large buffered body in pieces of this size, so it can stop between two of them when the
+        /// server already answered with an error. Default 32 KiB for HTTP/2. While this option is not
+        /// assigned, HTTP/1.1 writes up to 256 KiB at a time instead (32 KiB over <c>SslStream</c>), because
+        /// each socket write has a fixed cost on Mono and IL2CPP; assigning any value, 32 KiB included, sets
+        /// the size for both protocols. A source that returns less per read is sent as it arrives. Must be
+        /// positive.
+        /// </summary>
         public int DefaultStreamingSendBufferBytes
         {
             get => _defaultStreamingSendBufferBytes;
             set
             {
                 _defaultStreamingSendBufferBytes = ValidatePositive(value, nameof(DefaultStreamingSendBufferBytes));
+                _streamingSendBufferBytesSet = true;
                 _explicitlySet = true;
             }
         }
+
+        /// <summary>
+        /// True once <see cref="DefaultStreamingSendBufferBytes"/> was assigned, even to its default value.
+        /// Until then HTTP/1.1 uses its own, larger write size (#1266).
+        /// </summary>
+        internal bool IsStreamingSendBufferBytesSet => _streamingSendBufferBytesSet;
 
         /// <summary>
         /// HTTP/1.1 only: most bytes an HTTP/1.1 response body discards in one read while it drains body
@@ -305,7 +321,8 @@ namespace TurboHTTP.Core
                 _maxHttp11HeaderBytes = _maxHttp11HeaderBytes,
                 _maxHttp11TrailerBytes = _maxHttp11TrailerBytes,
                 _maxHttp11InterimResponses = _maxHttp11InterimResponses,
-                _explicitlySet = _explicitlySet
+                _explicitlySet = _explicitlySet,
+                _streamingSendBufferBytesSet = _streamingSendBufferBytesSet
             };
         }
 
