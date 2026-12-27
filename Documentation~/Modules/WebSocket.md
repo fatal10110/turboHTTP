@@ -150,6 +150,12 @@ proxy's 407 offers `Basic`, and only when cleartext is allowed and
 `ProxySettings.AllowPlaintextProxyAuth` by `WebSocketProxySettings.FromProxySettings`; `true` for
 settings made with the `WebSocketProxySettings` constructor). A proxy that closes the connection after its 407, or sends a chunked 407 body, is handled by reconnecting with the credentials. See PlatformNotes, "Cleartext traffic".
 
+### Socket I/O mode
+
+`WebSocketConnectionOptions.SocketIoMode` selects the socket I/O of the connection, for `ws://` and `wss://`, direct or through a proxy. `NetworkStream` is the default. `PollSelect` runs one thread per open connection, which wakes about 50 times per second even when no message arrives, so use it for a few connections; code that continues after an `await` without a synchronization context can run on that thread, and the connection receives nothing while it blocks. `Saea` allocates less. `Saea` and `PollSelect` are not yet validated for WebSocket on an IL2CPP player (#2012).
+
+The option is separate from `ConnectionPool.SocketIoMode` of an HTTP client, which covers HTTP only: `client.WebSocket(...)` keeps `NetworkStream` unless the configure callback sets the option. The built-in `RawSocketWebSocketTransport` honours it; a custom transport may ignore it.
+
 ## Sending and Receiving
 
 ### Sending

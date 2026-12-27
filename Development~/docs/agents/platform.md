@@ -17,7 +17,10 @@ Load for TLS, sockets, IL2CPP/AOT, iOS/Android behavior, timeouts or device vali
   are checked by `ServerCertificateVerifier` (#33): RFC 6125 host matching, then the platform verifier
   (revocation off): Windows crypt32, macOS and iOS SecTrust, the Android trust manager. Linux has no
   verifier, so every certificate is rejected (`certificate_unknown`). The macOS, iOS and Android
-  verifiers are not device-validated yet (#33, #239, #447).
+  verifiers are not device-validated yet (#33, #239, #447). The verifier runs on its own thread, never on a
+  pool thread (`PlatformVerifierThread`, #923). The Windows chain flags are `CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL`
+  and `CERT_CHAIN_DISABLE_AIA`; the root auto-update is not disabled (#938), but by Microsoft's documentation the
+  cache-only flag also blocks a root download. Not checked on Windows.
 - TLS fallback rule (#34, #110): Auto mode picks the TLS provider before the handshake and never
   picks one without full certificate chain validation; a failed handshake (certificate,
   authentication, network or platform capability) propagates to the caller with no runtime
@@ -26,6 +29,10 @@ Load for TLS, sockets, IL2CPP/AOT, iOS/Android behavior, timeouts or device vali
   SslStream; BouncyCastle → BouncyCastle. SslStream without ALPN APIs: offers containing `http/1.1`
   do a plain handshake (HTTP/1.1), an `h2`-only offer throws `PlatformNotSupportedException`.
 - SNI and Host use `Uri.IdnHost`; IP literals get no SNI (#46).
+- The zone id of an IPv6 literal may be an interface name. Mono reads a name as scope 0, so
+  `WireHost.ConnectHost` turns it into the index first (`if_nametoindex` from `libc`, then `libc.so.6`; numbers
+  only on Windows). The zone never goes on the wire. That `libc` loads in IL2CPP players is not confirmed
+  (#825, #1621).
 
 ### What Unity's SslStream trusts on Linux (#1970)
 
@@ -96,7 +103,8 @@ Recorded 2026-12-27 in Linux test players (x64) with `TlsBackend.SslStream`, in 
   (Wi-Fi ↔ LTE) leave half-open connections. No SO_KEEPALIVE today (#47); HTTP/2 PING liveness is
   missing (#22).
 - Background networking bridges (`Runtime/Unity/Mobile`, `Plugins/`) are unvalidated and must ship
-  as experimental (#106).
+  as experimental (#106). The Android bridge keeps no guard per request and makes no JNI hand-off per request
+  once the plugin is initialized (#983); not checked on a device.
 
 ## Timeouts (best effort on .NET Standard 2.1)
 
