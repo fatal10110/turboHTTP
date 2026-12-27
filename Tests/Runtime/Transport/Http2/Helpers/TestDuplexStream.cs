@@ -128,6 +128,9 @@ namespace TurboHTTP.Tests.Transport.Http2.Helpers
         private int _currentOffset;
         // Interlocked: async reads waiting on _available. _idle (under _gate) completes when it drops to zero.
         private int _pendingReads;
+        // For Describe: the latest read that had to wait, and the thread its wait resumed on (0: not yet).
+        private volatile Task _lastRead;
+        private volatile int _lastReadResumedOn;
         private TaskCompletionSource<bool> _idle;
 
         public BlockingStream(ReadSchedule readSchedule = null)
@@ -140,12 +143,15 @@ namespace TurboHTTP.Tests.Transport.Http2.Helpers
         /// <summary>
         /// For the message of a failed leak check (#1719). A read still waiting after the end was written: with 0
         /// entries free the end marker was given to that read, with 1 the token had already taken the read out of
-        /// the semaphore's queue. Either way the wait was ended and only its continuation is missing.
+        /// the semaphore's queue. Either way the wait was ended and only its continuation is missing. "Last read" says
+        /// whose: with the read completed, its reader was not resumed; with the wait resumed and the read not
+        /// completed, the thread that resumed it is still inside.
         /// </summary>
         internal string Describe()
         {
             lock (_gate)
-                return $"reads waiting={PendingReads}, entries free={_available.CurrentCount}, end written={_completed}";
+                return $"reads waiting={PendingReads}, entries free={_available.CurrentCount}, end written={_completed}, "
+                    + $"last read={_lastRead?.Status.ToString() ?? "none"} (wait resumed on thread {_lastReadResumedOn})";
         }
 
         public Task WhenNoPendingReadAsync()
@@ -196,7 +202,10 @@ namespace TurboHTTP.Tests.Transport.Http2.Helpers
             if (_currentChunk != null && _currentOffset < _currentChunk.Length)
                 return Task.FromResult(ConsumeCurrentChunk(buffer, offset, count));
 
-            return ReadAsyncCore(buffer, offset, count, cancellationToken);
+            _lastReadResumedOn = 0;
+            var read = ReadAsyncCore(buffer, offset, count, cancellationToken);
+            _lastRead = read;
+            return read;
         }
 
         private async Task<int> ReadAsyncCore(byte[] buffer, int offset, int count,
@@ -209,6 +218,7 @@ namespace TurboHTTP.Tests.Transport.Http2.Helpers
             }
             finally
             {
+                _lastReadResumedOn = Environment.CurrentManagedThreadId;
                 if (Interlocked.Decrement(ref _pendingReads) == 0)
                     SignalIdle();
             }
