@@ -620,7 +620,8 @@ namespace TurboHTTP.Transport.Connection
             // #369: a socket abandoned with a pending read, handshake or connect may still have a job
             // in IL2CPP's I/O selector under its descriptor number; a socket created now could get
             // that number and lose its own receive. Wait (bounded, honoring the connect deadline in
-            // the token) until those operations ended. One volatile read when nothing was abandoned.
+            // the token) until those operations ended. One volatile read when nothing was abandoned; other
+            // runtimes have a zero bound and never wait (#531).
             var settled = AbandonedSocketIo.WaitForSettledAsync(cancellationToken, settleTimeout);
             return settled.IsCompletedSuccessfully
                 ? ConnectSocketAsync(address, port, cancellationToken)

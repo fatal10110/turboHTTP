@@ -25,7 +25,9 @@ namespace TurboHTTP.Tests.Transport
     /// no socket is created until the abandoned operation ended or its bound expired. Mono removes
     /// the job on close, so the Editor cannot show the loss itself: these tests assert the order (the
     /// next socket is created only after the abandoned read ended), with reads that ignore their token
-    /// and <see cref="Stream.Dispose()"/> as on IL2CPP.
+    /// and <see cref="Stream.Dispose()"/> as on IL2CPP. The gate is off outside IL2CPP players (#531,
+    /// <see cref="AbandonedSocketIoRuntimeTests"/>): each entry and each wait here carries a bound of its own,
+    /// which turns it on for that call on every runtime.
     /// </summary>
     [TestFixture]
     public class AbandonedSocketIoTests
@@ -50,7 +52,7 @@ namespace TurboHTTP.Tests.Transport
         [Test]
         public void WaitForSettled_NothingAbandoned_CompletesSynchronously()
         {
-            Assert.IsTrue(AbandonedSocketIo.WaitForSettledAsync(CancellationToken.None).IsCompleted);
+            Assert.IsTrue(AbandonedSocketIo.WaitForSettledAsync(CancellationToken.None, LongSettle).IsCompleted);
         }
 
         [Test]
@@ -60,7 +62,7 @@ namespace TurboHTTP.Tests.Transport
             {
                 using var cts = new CancellationTokenSource();
                 cts.Cancel();
-                Assert.AreEqual(7, await AbandonOnCancel.WaitAsync(Task.FromResult(7), cts.Token));
+                Assert.AreEqual(7, await AbandonOnCancel.WaitAsync(Task.FromResult(7), cts.Token, new LongSettleResource()));
                 Assert.AreEqual(0, AbandonedSocketIo.PendingCount);
             }, Guard);
         }
