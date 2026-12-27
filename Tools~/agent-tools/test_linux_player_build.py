@@ -22,6 +22,7 @@ DATA = "TurboHttpTests_Data"
 UNITY = PRELUDE + r"""printf '%s\n' "$*" >> "$FAKE_WSL.unity.calls"
 [ "$(plan_next unity)" = ok ] || outage
 printf '%s\n' "${WSLENV:-}" > "$FAKE_WSL.wslenv"
+printf '%s\n' "${TURBOHTTP_LINUX_BACKEND:-}" > "$FAKE_WSL.backend"
 log=""
 while [ $# -gt 0 ]; do
   case "$1" in -logFile) log="$2"; shift ;; esac
@@ -66,7 +67,8 @@ class LinuxPlayerBuildTests(unittest.TestCase):
         self.write_exe(self.windows_unity, UNITY)
         engines = root / "Editor" / "Data" / "PlaybackEngines"
         self.linux_module = engines / "LinuxStandaloneSupport"
-        self.linux_module.mkdir(parents=True)
+        for backend in ("mono", "il2cpp"):
+            (self.linux_module / "Variations" / f"linux64_player_development_{backend}").mkdir(parents=True)
         (engines / "iOSSupport").mkdir()
         self.state = root / "state"
         self.localappdata = root / "localappdata"
@@ -158,6 +160,17 @@ class LinuxPlayerBuildTests(unittest.TestCase):
         self.assertIn("-testFilter Http2 -testCategory ExternalNetwork", call)
         self.assertIn("    Standalone: TURBOHTTP_BOUNCYCASTLE;TURBOHTTP_INTEGRATION_TESTS\n", self.settings())
 
+    def test_backend_reaches_the_build_hook(self):
+        for args, backend in (((), "Mono"), (("--backend", "Mono"), "Mono"), (("--backend", "IL2CPP"), "IL2CPP")):
+            with self.subTest(args):
+                result = self.build(*args)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(pathlib.Path(f"{self.state}.backend").read_text().strip(), backend)
+        hook = (self.proj / "Assets" / "Editor" / "TurboHttpLinuxTestBuild.cs").read_text()
+        for text in ('GetEnvironmentVariable("TURBOHTTP_LINUX_BACKEND") == "IL2CPP"', "ScriptingImplementation.IL2CPP",
+                     "ManagedStrippingLevel.High"):
+            self.assertIn(text, hook)
+
     def test_a_project_without_the_gc_key_gets_it(self):
         self.project(self.proj, "PlayerSettings:\n  scriptingDefineSymbols: {}\n")
         result = self.build()
@@ -180,14 +193,15 @@ class LinuxPlayerBuildTests(unittest.TestCase):
         result = self.build(UNITY_PATH=str(self.root / "nowhere" / "Unity"))
         self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
         self.assertIn("UNITY_UNAVAILABLE", result.stdout)
-        self.linux_module.rmdir()
-        result = self.build()
-        self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
-        self.assertIn("UNITY_UNAVAILABLE: Linux Build Support", result.stdout)
+        for backend in ("il2cpp", "mono"):
+            (self.linux_module / "Variations" / f"linux64_player_development_{backend}").rmdir()
+            result = self.build("--backend", {"il2cpp": "IL2CPP", "mono": "Mono"}[backend])
+            self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+            self.assertIn("UNITY_UNAVAILABLE: Linux Build Support", result.stdout)
         self.assertEqual(self.unity_calls(), [])
 
     def test_unknown_argument_exits_2(self):
-        for args in (("--stripping", "High"), ("--filter",)):
+        for args in (("--stripping", "High"), ("--filter",), ("--backend", "Il2cpp"), ("--backend",)):
             result = self.build(*args)
             self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
             self.assertIn("usage:", result.stderr)
@@ -203,7 +217,7 @@ class LinuxPlayerBuildTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn(f"-projectPath {proj} ", self.unity_calls()[0])
         self.assertIn(str(cache / "linux-build" / "player"), result.stdout)
-        self.assertIn("TURBOHTTP_LINUX_OUT", pathlib.Path(f"{self.state}.wslenv").read_text())
+        self.assertIn("TURBOHTTP_LINUX_OUT:TURBOHTTP_LINUX_BACKEND", pathlib.Path(f"{self.state}.wslenv").read_text())
         self.assert_player_in(self.out)
 
     def test_wsl_interop_outage_exits_5(self):

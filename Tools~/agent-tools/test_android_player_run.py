@@ -61,6 +61,9 @@ case "$*" in
   *getprop*) printf '%s\r\n' "${FAKE_ADB_ABI:-x86_64}" ;;
   *"dumpsys window"*) printf '    mShowingDream=false mDreamingLockscreen=%s\r\n' "${FAKE_ADB_LOCKED:-false}" ;;
   *"logcat -d"*) [ ! -f "$FAKE_WSL.logcat" ] || sed 's/$/\r/' "$FAKE_WSL.logcat" ;;
+  *"resolve-activity"*)
+    [ -z "${FAKE_ADB_ACTIVITY:-}" ] ||
+      printf 'priority=0 preferredOrder=0\r\ncom.turbohttp.playersmoke/%s\r\n' "$FAKE_ADB_ACTIVITY" ;;
   *"am start"*) printf 'Starting: Intent { cmp=com.turbohttp.playersmoke/com.unity3d.player.UnityPlayerActivity }\r\nStatus: ok\r\n' ;;
   *"pidof "*) if [ -n "${FAKE_ADB_GONE:-}" ]; then printf 'none\r\n'; else printf '4242\r\n'; fi ;;
   *"ps -A"*)
@@ -152,6 +155,14 @@ class AndroidPlayerRunTests(unittest.TestCase):
 
     def run_apk(self, *args, **env):
         return self.run_script("build-player.sh", "--target", "android-il2cpp", "--apk", str(self.apk), *args, **env)
+
+    def test_launches_the_activity_the_apk_declares(self):
+        # Unity 6 projects use UnityPlayerGameActivity by default (#865).
+        self.logcat(PASS_LOG)
+        result = self.run_apk(FAKE_ADB_ACTIVITY="com.unity3d.player.UnityPlayerGameActivity")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        start = [c for c in self.calls("adb") if "am start" in c]
+        self.assertEqual(start, [f"shell am start -W -n {PKG}/com.unity3d.player.UnityPlayerGameActivity"])
 
     def test_pass_marker_installs_launches_and_passes(self):
         self.logcat(PASS_LOG)
@@ -474,7 +485,7 @@ class AndroidPlayerRunTests(unittest.TestCase):
         self.assertIn("must be an https URL", result.stderr)
 
     def test_usage_errors(self):
-        for args in (["--target", "win64-mono", "--run"], ["--target", "android-il2cpp", "--arch", "armv7"],
+        for args in (["--target", "win64-mono", "--run"], ["--target", "android-il2cpp", "--arch", "mips"],
                      ["--target", "android-il2cpp", "--network"], ["--target", "android-il2cpp", "--serial"],
                      ["--target", "android-il2cpp", "--suspend"], ["--target", "win64-il2cpp", "--suspend"],
                      ["--target", "win64-mono", "--network", "--suspend"],

@@ -63,7 +63,7 @@ CELLS = (
     {"id": "standalone-linux", "target": "StandaloneLinux64", "backend": "Mono|IL2CPP",
      "match": {"target": "StandaloneLinux64"}, "absent": "not-run",
      "reason": "run Tools~/unity/run-linux-player-tests.sh and add its results.xml with "
-               "--set target=StandaloneLinux64 --set backend=Mono (#404)"},
+               "--set target=StandaloneLinux64 --set backend=<Mono|IL2CPP> (#404, #1968)"},
     {"id": "android-il2cpp-arm64", "target": "Android", "backend": "IL2CPP",
      "match": {"target": "Android", "arch": "arm64"}, "absent": "needs-device-validation",
      "reason": "physical arm64 device run (#99)"},

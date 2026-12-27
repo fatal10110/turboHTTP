@@ -225,7 +225,8 @@ namespace TurboHTTP.Core
         /// <summary>
         /// How long a connection with open streams waits between liveness PINGs (RFC 9113 Section 6.7).
         /// A connection with no open streams sends no PINGs. <see cref="TimeSpan.Zero"/> disables liveness
-        /// PINGs. Defaults to 30 seconds.
+        /// PINGs. Defaults to 30 seconds. A server may close a connection that gets many PINGs without other
+        /// traffic (GOAWAY <c>too_many_pings</c>), so an interval of a few seconds can end a paused download.
         /// </summary>
         public TimeSpan PingInterval
         {

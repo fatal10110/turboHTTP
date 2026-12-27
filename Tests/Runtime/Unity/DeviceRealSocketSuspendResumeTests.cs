@@ -22,7 +22,7 @@ namespace TurboHTTP.Tests.UnityModule
 {
     /// <summary>
     /// #1289 / #99 device row: real sockets across real application suspensions, against public servers with
-    /// BouncyCastle (ALPN h2; PING every second, 2 s timeout) and one wss connection (keep-alive Ping every
+    /// BouncyCastle (ALPN h2; PING every 3 s, 2 s timeout) and one wss connection (keep-alive Ping every
     /// second, 2 s pong timeout). Each cycle holds a large HTTP/2 download open, unread, across the suspension,
     /// so that connection's liveness PINGs are armed while the process is frozen. After each resume: the held
     /// download must deliver more data or fail fast as <see cref="UHttpException"/>; the first GET on the idle
@@ -52,6 +52,9 @@ namespace TurboHTTP.Tests.UnityModule
         private static readonly TimeSpan FailFastBound = TimeSpan.FromSeconds(10);
         private static readonly Uri EchoUrl = new Uri("wss://echo.websocket.org/");
         private static readonly TimeSpan KeepAlive = TimeSpan.FromSeconds(1);
+        // The host of the held download ends a connection with GOAWAY too_many_pings after about 23 PINGs without new
+        // data (#1314). At 3 s that is more than the time a cycle holds the body unread.
+        private static readonly TimeSpan Http2PingInterval = TimeSpan.FromSeconds(3);
         private static readonly TimeSpan KeepAliveTimeout = TimeSpan.FromSeconds(2);
         private static readonly TimeSpan RequestBound = TimeSpan.FromSeconds(15);
         private const float EchoBoundSeconds = 15f;
@@ -78,7 +81,7 @@ namespace TurboHTTP.Tests.UnityModule
             // connection after a resume send a PING first.
             var transport = new RawSocketTransport(pool, TlsBackend.BouncyCastle, new Http2Options
             {
-                PingInterval = KeepAlive,
+                PingInterval = Http2PingInterval,
                 PingTimeout = KeepAliveTimeout,
                 ReuseProbeIdleThreshold = KeepAlive
             }, new StreamingOptions
@@ -221,7 +224,7 @@ namespace TurboHTTP.Tests.UnityModule
 
                 double longest = 0;
                 int freezes, longFreezes = 0;
-                double deadlines = (KeepAlive + KeepAliveTimeout).TotalSeconds;
+                double deadlines = (Http2PingInterval + KeepAliveTimeout).TotalSeconds;
                 lock (_gate)
                 {
                     freezes = _freezes.Count;
