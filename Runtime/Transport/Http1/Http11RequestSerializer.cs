@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using System.Net.Security;
 using System.Net.Sockets;
 using System.Threading;
 using System.Threading.Tasks;
@@ -88,6 +89,15 @@ namespace TurboHTTP.Transport.Http1
         private const int ChunkSizeLineBytes = 10;
         private const int ChunkTrailingBytes = 2;
 
+        // Most bytes of one body write while DefaultStreamingSendBufferBytes is not assigned (#1266). On Mono
+        // and IL2CPP an asynchronous socket write costs about the same whatever its size, so the size sets the
+        // upload throughput. The framing of a chunk counts too: the write then fills a 256 KiB pool array.
+        internal const int DefaultWriteBytes = 256 * 1024;
+
+        // The same over SslStream, which splits a write into records itself: a larger write gains little there,
+        // and a provider may encrypt all of it into one growing buffer first (Mono's BTLS does).
+        internal const int DefaultSslStreamWriteBytes = 32 * 1024;
+
         // A head that needs more grows the writer's buffer.
         private const int InitialHeadBytes = 1024;
 
@@ -130,7 +140,7 @@ namespace TurboHTTP.Transport.Http1
             var bodyWriteMode = ResolveBodyWriteMode(request);
             ValidateTrailerCompatibility(request.Content, bodyWriteMode);
             int smallBufferedRequestThresholdBytes = streamingOptions.SmallBufferedRequestThresholdBytes;
-            int streamingSendBufferBytes = streamingOptions.DefaultStreamingSendBufferBytes;
+            int streamingSendBufferBytes = GetSendBufferBytes(streamingOptions, bodyWriteMode, stream);
             bool hasRequestTrailers = request.Content.TrailerProvider != null;
 
             var earlyResponse = writeState != null
@@ -281,7 +291,7 @@ namespace TurboHTTP.Transport.Http1
                     "A request body read session is required for non-empty streaming or chunked bodies.");
             }
 
-            int sendBufferBytes = streamingOptions.DefaultStreamingSendBufferBytes;
+            int sendBufferBytes = GetSendBufferBytes(streamingOptions, bodyWriteMode, stream);
             if (!bodyWriteMode.BufferedBody.IsEmpty)
             {
                 await WriteBufferedBodyAsync(
@@ -531,11 +541,35 @@ namespace TurboHTTP.Transport.Http1
             }
         }
 
-        /// <summary>Rents the send buffer of a streamed body: chunk data has room for its framing around it.</summary>
+        /// <summary>
+        /// Most body bytes of one write: <see cref="StreamingOptions.DefaultStreamingSendBufferBytes"/> once it
+        /// was assigned, else what fits a write of <see cref="GetDefaultWriteBytes"/>.
+        /// </summary>
+        private static int GetSendBufferBytes(
+            StreamingOptions options,
+            RequestBodyWriteMode bodyWriteMode,
+            Stream stream)
+        {
+            if (options.IsStreamingSendBufferBytesSet)
+                return options.DefaultStreamingSendBufferBytes;
+
+            int writeBytes = GetDefaultWriteBytes(stream);
+            return bodyWriteMode.Kind == RequestBodyWriteKind.Chunked
+                ? writeBytes - ChunkSizeLineBytes - ChunkTrailingBytes
+                : writeBytes;
+        }
+
+        internal static int GetDefaultWriteBytes(Stream stream) =>
+            stream is SslStream ? DefaultSslStreamWriteBytes : DefaultWriteBytes;
+
+        /// <summary>
+        /// Rents the send buffer of a streamed body: chunk data has room for its framing around it, a known
+        /// length never needs more than the whole body.
+        /// </summary>
         private static byte[] RentSendBuffer(RequestBodyWriteMode bodyWriteMode, int sendBufferBytes) =>
             ByteArrayPool.Rent(bodyWriteMode.Kind == RequestBodyWriteKind.Chunked
                 ? checked(ChunkSizeLineBytes + sendBufferBytes + ChunkTrailingBytes)
-                : sendBufferBytes);
+                : (int)Math.Min(bodyWriteMode.KnownLength.Value, sendBufferBytes));
 
         /// <summary>
         /// Where the next body read goes. A known-length body is never read past its Content-Length
@@ -549,7 +583,7 @@ namespace TurboHTTP.Transport.Http1
         {
             return bodyWriteMode.Kind == RequestBodyWriteKind.Chunked
                 ? new Memory<byte>(buffer, ChunkSizeLineBytes, sendBufferBytes)
-                : new Memory<byte>(buffer, 0, (int)Math.Min(bodyWriteMode.KnownLength.Value - bytesSent, buffer.Length));
+                : new Memory<byte>(buffer, 0, (int)Math.Min(bodyWriteMode.KnownLength.Value - bytesSent, sendBufferBytes));
         }
 
         /// <summary>
@@ -788,7 +822,7 @@ namespace TurboHTTP.Transport.Http1
         /// <param name="bytesSentWithHead">Body bytes the caller already sent with the head.</param>
         /// <param name="stream">The connection stream.</param>
         /// <param name="writeState">Records how far the body got; may be null.</param>
-        /// <param name="sendBufferBytes">The most body bytes of one chunk.</param>
+        /// <param name="sendBufferBytes">The most body bytes of one read and its write.</param>
         /// <param name="earlyResponse">Checked before each read this method starts (RFC 9112 Section 9.5).</param>
         /// <param name="ct">Cancels the body.</param>
         private static async Task WriteStreamedBodyAsync(
