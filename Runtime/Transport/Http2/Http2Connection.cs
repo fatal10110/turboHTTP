@@ -229,7 +229,7 @@ namespace TurboHTTP.Transport.Http2
         /// <summary>
         /// Why the connection failed when that happened before the server's SETTINGS preface was applied, else
         /// null: the peer closed at once, stayed silent or does not speak HTTP/2. The request that dialed the
-        /// connection treats it as a failed dial (RawSocketTransport.HandOffToHttp2Async).
+        /// connection treats it as a failed dial (Http2Dispatcher.HandOffToHttp2Async).
         /// </summary>
         internal UHttpError HandshakeFailure => Volatile.Read(ref _handshakeFailure);
 
