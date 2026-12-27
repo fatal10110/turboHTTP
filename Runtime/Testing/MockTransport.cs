@@ -621,7 +621,7 @@ namespace TurboHTTP.Testing
         /// caller's token) is created only when the dispatch awaits something that can observe it; the
         /// pre-delivery check also compares the elapsed time, so a synchronous handler that overruns the
         /// deadline is reported as a timeout without a timer. Infinite timeouts and values beyond the timer
-        /// range arm nothing, as RawSocketTransport.IsTimerTimeout.
+        /// range arm nothing, as RequestPreflight.IsTimerTimeout in the real transport.
         /// </summary>
         private struct DispatchDeadline
         {
