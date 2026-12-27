@@ -180,11 +180,31 @@ namespace TurboHTTP.Transport.Http1
                 }
                 else
                 {
+                    // The one wait of the head read (#120): it runs here, not under the parser's async methods,
+                    // which then find a head that came in one piece buffered and complete synchronously. false =
+                    // EOF: ParseHeadAsync then reports the ClosedBeforeStatusLine stale case. A head read the TLS
+                    // early-response check already started owns the reader (#1470): the watchdog waits for its
+                    // first plaintext byte, not for its final head (an interim 1xx proves the peer alive).
                     if (options.IsFirstByteWatchdogArmed)
                     {
-                        await AwaitFirstResponseByteAsync(
-                                stream, reader, options, tlsEarlyResponse?.FirstResponseByte, ct)
-                            .ConfigureAwait(false);
+                        Exception failure = null;
+                        options.Deadline.BeginFirstByteWait(options.FirstByteTimeout);
+                        try
+                        {
+                            await (tlsEarlyResponse?.FirstResponseByte ?? reader.EnsureBufferedAsync(ct))
+                                .ConfigureAwait(false);
+                        }
+                        catch (Exception ex)
+                        {
+                            failure = ex;
+                        }
+
+                        EndFirstByteWait(stream, options, failure, ct);
+                    }
+                    else if (earlyHeadRead == null)
+                    {
+                        // As a Task, like the wait above: both use one awaiter field of the state machine.
+                        await ((Task)reader.EnsureBufferedAsync(ct)).ConfigureAwait(false);
                     }
 
                     head = await (earlyHeadRead ?? Http11ResponseParser.ParseHeadAsync(
@@ -241,10 +261,11 @@ namespace TurboHTTP.Transport.Http1
         }
 
         /// <summary>
-        /// Waits for the first response byte on a reused connection (#47). Expiry cancels
-        /// <paramref name="ct"/>, the token of <see cref="Http11ExchangeOptions.Deadline"/>: that ends the wait
-        /// even on Mono and IL2CPP, where the socket read ignores its token once it is pending. The connection is
-        /// then closed (<see cref="Http11ExchangeOptions.AbortConnection"/>) and the expiry surfaces as an
+        /// Settles the wait for the first response byte on a reused connection (#47), which
+        /// <see cref="RequestDeadline.BeginFirstByteWait"/> bounded and which ended with <paramref name="failure"/>, or
+        /// null. Expiry cancelled <paramref name="ct"/>, the token of <see cref="Http11ExchangeOptions.Deadline"/>: that
+        /// ends the wait even on Mono and IL2CPP, where the socket read ignores its token once it is pending. The
+        /// connection is then closed (<see cref="Http11ExchangeOptions.AbortConnection"/>) and the expiry surfaces as an
         /// <see cref="IOException"/>, which the stale-connection retry treats like a connection the server
         /// closed while idle. The abandoned head read keeps the old socket's
         /// descriptor open until it ended (HoldingNetworkStream, #384), so the retry socket cannot reuse
@@ -252,29 +273,11 @@ namespace TurboHTTP.Transport.Http1
         /// the race (AbandonedSocketIo), which delays the retry socket by at most its settle bound.
         /// Caller cancellation, transport dispose and the request timeout keep their own handling.
         /// </summary>
-        private static async Task AwaitFirstResponseByteAsync(
-            Stream stream,
-            BufferedStreamReader reader,
-            Http11ExchangeOptions options,
-            Task earlyFirstByteRead,
-            CancellationToken ct)
+        private static void EndFirstByteWait(
+            Stream stream, in Http11ExchangeOptions options, Exception failure, CancellationToken ct)
         {
+            // Judged only now, once the wait ended: the bound may expire until then.
             var deadline = options.Deadline;
-            Exception failure = null;
-            deadline.BeginFirstByteWait(options.FirstByteTimeout);
-            try
-            {
-                // false = EOF: ParseHeadAsync then reports the ClosedBeforeStatusLine stale case.
-                // A head read the TLS early-response check already started owns the first-byte read
-                // (#1470): the watchdog waits for its first plaintext byte, not for its final head
-                // (an interim 1xx proves the peer alive).
-                await (earlyFirstByteRead ?? reader.EnsureBufferedAsync(ct)).ConfigureAwait(false);
-            }
-            catch (Exception ex)
-            {
-                failure = ex; // judged below, once the wait ended: the bound may expire until then
-            }
-
             if (deadline.EndFirstByteWait())
             {
                 if (failure != null)
