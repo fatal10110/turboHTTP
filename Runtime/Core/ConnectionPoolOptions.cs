@@ -4,7 +4,8 @@ using TurboHTTP.Transport.Connection;
 namespace TurboHTTP.Core
 {
     /// <summary>
-    /// Selects the socket I/O implementation used by the connection pool.
+    /// Selects the socket I/O implementation of a connection: <see cref="ConnectionPoolOptions.SocketIoMode"/> for
+    /// HTTP, <c>WebSocketConnectionOptions.SocketIoMode</c> for a WebSocket connection.
     /// </summary>
     public enum SocketIoMode
     {
@@ -213,6 +214,8 @@ namespace TurboHTTP.Core
         /// Defaults to <see cref="SocketIoMode.NetworkStream"/> for maximum compatibility.
         /// Set to <see cref="SocketIoMode.Saea"/> to enable zero-allocation socket I/O on
         /// platforms with native async socket support.
+        /// Covers HTTP only: a WebSocket connection uses <c>WebSocketConnectionOptions.SocketIoMode</c>, whatever
+        /// is set here.
         /// </summary>
         public SocketIoMode SocketIoMode
         {

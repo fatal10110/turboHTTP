@@ -180,14 +180,15 @@ namespace TurboHTTP.WebSocket.Transport
                 }
 
                 // The stream owns the socket; it keeps the handle until a read pending at disposal ended (#384).
-                // SocketIoMode is an option of the HTTP pool only.
-                var stream = ConnectionDialer.CreateBaseStream(socket, SocketIoMode.NetworkStream);
+                // disposeWaits false: the callback below and those of WebSocketConnection dispose it inside Cancel().
+                var stream = ConnectionDialer.CreateBaseStream(socket, options.SocketIoMode, disposeWaits: false);
 
                 // #226 (same pattern as #162 in RawSocketTransport): Mono/IL2CPP NetworkStream ignores the
                 // token once a read is pending, so a proxy that never answers CONNECT or a server that
                 // stalls the TLS handshake would hold this call past the handshake timeout. Disposing the
                 // stream (and the socket it owns) on cancellation faults the pending read; the fault is
-                // reported as cancellation, never as a proxy or tunnel failure.
+                // reported as cancellation, never as a proxy or tunnel failure. The channels of the other modes
+                // honour the token themselves; there the callback covers a step with no read or write pending.
                 Stream connected;
                 var disposeOnCancel = RegisterDisposeOnCancel(stream, socket, ct);
                 try

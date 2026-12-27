@@ -21,13 +21,22 @@ namespace TurboHTTP.Transport.Tcp
             "This connection's socket mode supports asynchronous I/O only. Use ReadAsync and WriteAsync.";
 
         private readonly ISocketChannel _channel;
+        private readonly bool _disposeWaits;
         // volatile: CanRead/CanWrite are read from arbitrary threads (e.g. SslStream internals), and must see
         // the disposed state on ARM64 IL2CPP.
         private volatile bool _disposed;
 
-        public SocketChannelStream(ISocketChannel channel)
+        /// <param name="channel">The channel; the stream owns it.</param>
+        /// <param name="disposeWaits">
+        /// False: disposal only begins the channel's (<see cref="ISocketChannel.BeginDispose"/>) and never blocks,
+        /// for an owner that disposes the stream inside token callbacks. The poll/select channel runs its
+        /// caller's continuations on its poll thread, and one that releases the callback's registration there
+        /// waits for the callback, so a callback that waits for that thread stalls for the whole bound.
+        /// </param>
+        public SocketChannelStream(ISocketChannel channel, bool disposeWaits = true)
         {
             _channel = channel ?? throw new ArgumentNullException(nameof(channel));
+            _disposeWaits = disposeWaits;
         }
 
         // ── Stream properties ──────────────────────────────────────────────────
@@ -95,7 +104,13 @@ namespace TurboHTTP.Transport.Tcp
             if (_disposed) return;
             _disposed = true;
             if (disposing)
-                _channel.Dispose();
+            {
+                if (_disposeWaits)
+                    _channel.Dispose();
+                else
+                    _channel.BeginDispose();
+            }
+
             base.Dispose(disposing);
         }
 
