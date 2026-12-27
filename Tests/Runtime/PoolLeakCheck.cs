@@ -141,7 +141,7 @@ namespace TurboHTTP.Tests
 
         internal static PoolCounters Begin()
         {
-            CollectAndFinalize();
+            DrainFinalizers();
             return PoolCounters.Capture();
         }
 
@@ -152,7 +152,7 @@ namespace TurboHTTP.Tests
         /// </summary>
         internal static PoolCounters BeginRecordingRents()
         {
-            CollectAndFinalize();
+            DrainFinalizers();
             // Before the snapshot, so every array rented after it is recorded.
             ByteArrayPool.StartRecordingRents();
             ByteArrayPool.RentScope = TestContext.CurrentContext.Test.FullName;
@@ -193,7 +193,7 @@ namespace TurboHTTP.Tests
             var elapsed = Stopwatch.StartNew();
             while (true)
             {
-                CollectAndFinalize();
+                DrainFinalizers();
                 string growth = PoolCounters.Capture().DescribeGrowthSince(begin);
                 long now = elapsed.ElapsedMilliseconds;
                 trace.Checks++;
@@ -290,7 +290,14 @@ namespace TurboHTTP.Tests
             }
         }
 
-        private static void CollectAndFinalize()
+        /// <summary>
+        /// Runs the finalizers of what is already unreachable. <see cref="ByteArrayPoolDiagnostics.ActiveCount"/> is
+        /// process-wide and drops when a finalizer abandons an array an earlier test never disposed, so a collection
+        /// between two reads fails a correct test (#1988). Call this in [SetUp], or in the test before its first read;
+        /// <c>check_repo.py poolbaseline</c> finds a fixture that does not. A <see cref="PoolLeakCheckedFixture"/>
+        /// already does it.
+        /// </summary>
+        internal static void DrainFinalizers()
         {
             GC.Collect();
             GC.WaitForPendingFinalizers();

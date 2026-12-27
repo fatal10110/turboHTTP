@@ -24,9 +24,7 @@ namespace TurboHTTP.Tests.Core
         public void SetUp()
         {
             // Drain finalizers of earlier tests' abandoned buffers so they cannot shift the delta.
-            GC.Collect();
-            GC.WaitForPendingFinalizers();
-            GC.Collect();
+            PoolLeakCheck.DrainFinalizers();
             _baseline = Active();
         }
 

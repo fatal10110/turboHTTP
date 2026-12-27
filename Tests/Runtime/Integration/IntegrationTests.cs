@@ -618,31 +618,10 @@ namespace TurboHTTP.Tests.Integration
 
                 Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
 
-                bool usedHttp2 = TryHasHttp2Connection(transport, TrustedHost, 443);
-                string negotiatedAlpn = TryGetNegotiatedAlpn(pool, TrustedHost);
                 // #413: h2 where the pool's provider can negotiate ALPN, else the asserted HTTP/1.1 fallback.
-                AlpnAssert.UsedHttp2(PoolProvider(pool, TrustedHost), negotiatedAlpn, usedHttp2, TrustedHost);
+                var (provider, alpn, usedHttp2) = AlpnAssert.ConnectionTo(transport, pool, TlsBackend.Auto, TrustedHost, 443);
+                AlpnAssert.UsedHttp2(provider, alpn, usedHttp2, TrustedHost);
             });
-        }
-
-        private static ITlsProvider PoolProvider(TcpConnectionPool pool, string hostFragment)
-        {
-            Assert.IsTrue(pool.TryGetTlsProviderName(hostFragment, out var providerName) && providerName != null,
-                "Expected to capture TLS provider name from pooled connection");
-            return TlsProviderSelector.GetProvider(
-                providerName == "BouncyCastle" ? TlsBackend.BouncyCastle : TlsBackend.SslStream);
-        }
-
-        private static string TryGetNegotiatedAlpn(TcpConnectionPool pool, string hostFragment)
-        {
-            return pool.TryGetNegotiatedAlpnProtocol(hostFragment, out var negotiatedAlpn)
-                ? negotiatedAlpn
-                : null;
-        }
-
-        private static bool TryHasHttp2Connection(RawSocketTransport transport, string host, int port)
-        {
-            return transport.HasHttp2Connection(host, port);
         }
     }
 }

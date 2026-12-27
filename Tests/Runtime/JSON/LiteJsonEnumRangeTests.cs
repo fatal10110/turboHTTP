@@ -145,14 +145,15 @@ namespace TurboHTTP.Tests.JSON
         // player run names an IL2CPP difference that is not recorded here yet.
         //
         // Recorded difference: IL2CPP players (Unity 2022.3.62f3, Win64 and Android x86_64 emulators) miss
-        // the negative-to-unsigned overflow check, so checked((byte)-1L) throws nothing. 256L still throws.
+        // the negative-to-unsigned overflow check, so checked((byte)-1L) throws nothing. 256L still throws. IL2CPP of
+        // Unity 6.7 throws for both, as Mono does (#1996); the versions between them are not measured.
         // Range-check before converting a signed value to an unsigned type; do not rely on checked().
 
         [TestCase(256L)]
         [TestCase(-1L)]
         public void Probe_CheckedByteConversion_ThrowsOverflow(long value)
         {
-#if ENABLE_IL2CPP && !UNITY_EDITOR
+#if ENABLE_IL2CPP && !UNITY_EDITOR && !UNITY_6000_7_OR_NEWER
             if (value < 0)
             {
                 Assert.DoesNotThrow(() => GC.KeepAlive(checked((byte)value)),

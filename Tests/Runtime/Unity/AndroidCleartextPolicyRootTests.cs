@@ -1,5 +1,4 @@
 using System;
-using System.Linq;
 using System.Reflection;
 using NUnit.Framework;
 using TurboHTTP.Core;
@@ -7,7 +6,6 @@ using TurboHTTP.Core;
 using TurboHTTP.Unity.Mobile.Android;
 #endif
 using UnityEngine;
-using UnityEngine.Scripting;
 
 namespace TurboHTTP.Tests.UnityModule
 {
@@ -49,20 +47,12 @@ namespace TurboHTTP.Tests.UnityModule
         [Test]
         public void Bootstrap_InstallsThePolicyAtSubsystemRegistration_AndSurvivesStripping()
         {
-            Assert.That(Hook, Is.Not.Null, "TurboHttpBootstrap.RegisterPlatformPolicies");
-
-            var hook = Hook.GetCustomAttribute<RuntimeInitializeOnLoadMethodAttribute>();
-            Assert.That(hook, Is.Not.Null, "[RuntimeInitializeOnLoadMethod] on the policy hook");
-            Assert.That(hook.loadType, Is.EqualTo(RuntimeInitializeLoadType.SubsystemRegistration),
-                "installed before any scene, BeforeSceneLoad or Awake code can send a request");
-            // RuntimeInitializeOnLoadMethodAttribute derives from PreserveAttribute, so match the exact
-            // type: GetCustomAttribute<PreserveAttribute>() would throw AmbiguousMatchException (#276).
-            Assert.That(Hook.GetCustomAttributes<PreserveAttribute>().Any(a => a.GetType() == typeof(PreserveAttribute)),
-                Is.True, "explicit [Preserve] on the method");
-            Assert.That(typeof(TurboHttpBootstrap).GetCustomAttribute<PreserveAttribute>(), Is.Not.Null,
-                "[Preserve] on the type");
-            Assert.That(typeof(TurboHttpBootstrap).Assembly.GetCustomAttribute<AlwaysLinkAssemblyAttribute>(),
-                Is.Not.Null, "[assembly: AlwaysLinkAssembly] so UnityLinker processes the unreferenced assembly");
+            // SubsystemRegistration: before any scene, BeforeSceneLoad or Awake code can send a request. Where the linker
+            // removed the attributes, AndroidPlayer_StartsWithThePlatformPolicyInstalled checks that the policy is there,
+            // from this hook or from the one in TurboHTTP.Unity.
+            StrippingRoots.AssertStartupHook(Hook, RuntimeInitializeLoadType.SubsystemRegistration);
+            StrippingRoots.AssertPreserved(typeof(TurboHttpBootstrap));
+            StrippingRoots.AssertAlwaysLinked(typeof(TurboHttpBootstrap).Assembly);
         }
 
         [Test]

@@ -26,9 +26,7 @@ namespace TurboHTTP.Tests.Core
         {
             // Drain finalizers of earlier tests' undisposed responses before the baseline
             // (as SegmentedBufferFamilyTests does).
-            GC.Collect();
-            GC.WaitForPendingFinalizers();
-            GC.Collect();
+            PoolLeakCheck.DrainFinalizers();
             _baseline = Active();
         }
 
