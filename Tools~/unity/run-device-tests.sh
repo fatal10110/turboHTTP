@@ -905,7 +905,7 @@ suspend_abort() {
 # One cycle ($1: "c/n", $2: seconds in the background). Fails when the driver must not go on: no player to stop, one
 # it could not resume, or one whose test is over.
 suspend_cycle() {
-  local pid state="" try end
+  local pid state="" try end s
   suspend_send shell input keyevent KEYCODE_HOME || true
   sleep "$suspend_settle_s"  # Unity's main thread sees the pause first
   pid="$(player_pid)"
@@ -917,7 +917,9 @@ suspend_cycle() {
     suspend_pid="$pid"
     if suspend_signal STOP "$pid"; then
       echo "run-device-tests: suspend $1: stopped pid $pid for $2 s"
-      sleep "$2"
+      # One second at a time: a signal that arrives while bash starts a sleep does not reach it, and the trap,
+      # which resumes the player, waits for that sleep to end (#1977).
+      for ((s = 0; s < $2; s++)); do sleep 1; done
       end=$((SECONDS + suspend_stop_s))
       for ((try = 0; try < suspend_tries && SECONDS < end; try++)); do
         suspend_state "$pid"
