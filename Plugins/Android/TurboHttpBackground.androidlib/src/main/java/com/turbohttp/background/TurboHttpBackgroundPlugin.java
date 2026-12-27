@@ -17,7 +17,6 @@ public final class TurboHttpBackgroundPlugin {
     /** Tag on every deferred job, so a new process can cancel the ones a dead process left (#940). */
     static final String DEFERRED_WORK_TAG = "turbohttp-deferred";
 
-    private static final ConcurrentHashMap<String, Long> activeGuards = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<String, String> statusByKey = new ConcurrentHashMap<>();
     private static final Object initLock = new Object();
     private static volatile Context applicationContext;
@@ -48,18 +47,6 @@ public final class TurboHttpBackgroundPlugin {
             applicationContext = resolved;
         }
         return true;
-    }
-
-    public static void beginInProcessGuard(String scopeId, int graceMs) {
-        if (scopeId != null) {
-            activeGuards.put(scopeId, System.currentTimeMillis() + graceMs);
-        }
-    }
-
-    public static void endInProcessGuard(String scopeId) {
-        if (scopeId != null) {
-            activeGuards.remove(scopeId);
-        }
     }
 
     public static boolean enqueueDeferredWork(String dedupeKey) {
@@ -103,10 +90,6 @@ public final class TurboHttpBackgroundPlugin {
 
         String status = statusByKey.get(dedupeKey);
         return status != null ? status : "UNKNOWN";
-    }
-
-    public static int currentGuardCount() {
-        return activeGuards.size();
     }
 
     /** Records the status of a key this process enqueued; {@code false} for any other key. */

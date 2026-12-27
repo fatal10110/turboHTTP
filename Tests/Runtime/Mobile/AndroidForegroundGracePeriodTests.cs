@@ -144,12 +144,6 @@ namespace TurboHTTP.Tests.Mobile
         {
             public bool EnsureInitialized() => true;
 
-            public bool BeginGuard(string scopeId, int graceMilliseconds) => true;
-
-            public void EndGuard(string scopeId)
-            {
-            }
-
             public bool EnqueueDeferredWork(string dedupeKey) => true;
 
             public void CancelDeferredWork(string dedupeKey)

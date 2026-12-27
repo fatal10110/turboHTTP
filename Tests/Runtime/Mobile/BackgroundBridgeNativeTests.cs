@@ -148,7 +148,7 @@ namespace TurboHTTP.Tests.Mobile
                 Assert.IsTrue(bridge.TryMarkReplayComplete("key"));
 
                 CollectionAssert.AreEqual(
-                    new[] { "init", "init", "begin", "end", "init", "enqueue:key", "init", "cancel:key" },
+                    new[] { "init", "init", "init", "enqueue:key", "init", "cancel:key" },
                     plugin.Calls);
                 CollectionAssert.AreEqual(new[] { thread }, plugin.Threads);
             });
@@ -284,17 +284,6 @@ namespace TurboHTTP.Tests.Mobile
             {
                 Record("init");
                 return Initialized;
-            }
-
-            public bool BeginGuard(string scopeId, int graceMilliseconds)
-            {
-                Record("begin");
-                return true;
-            }
-
-            public void EndGuard(string scopeId)
-            {
-                Record("end");
             }
 
             public bool EnqueueDeferredWork(string dedupeKey)

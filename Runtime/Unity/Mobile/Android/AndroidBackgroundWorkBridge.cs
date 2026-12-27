@@ -9,7 +9,7 @@ using TurboHTTP.Core.Internal;
 namespace TurboHTTP.Unity.Mobile.Android
 {
     /// <summary>
-    /// Holds an in-process guard while a request runs. A scope expires when the app has been paused
+    /// Gives each request a scope while it runs. A scope expires when the app has been paused
     /// for <see cref="AndroidBackgroundWorkConfig.BackgroundBudgetMilliseconds"/> (Android has no
     /// <c>backgroundTimeRemaining</c>); <see cref="BackgroundNetworkingInterceptor"/> then cancels the
     /// in-flight request and hands a replayable one to WorkManager through
@@ -23,10 +23,11 @@ namespace TurboHTTP.Unity.Mobile.Android
     /// Every plugin call is made synchronously through JNI on TurboHTTP's attached JNI thread (the
     /// Unity main thread calls inline), never through <see cref="MainThreadDispatcher"/>, so nothing
     /// waits on the player loop, no worker blocks on the main thread (#88, #181) and no pool thread
-    /// is left attached to the Java VM (#328). The expiry budget is timed on the thread pool from the
-    /// player's pause notification, so it fires while the player loop is paused; the bridge owns the
-    /// expiration token every scope carries and cancels it when the budget is spent. Returning to the
-    /// foreground gives later scopes a fresh token. The bridge listens to the signal only while it
+    /// is left attached to the Java VM (#328). A request makes no JNI call once the plugin is
+    /// initialized: its scope is kept here only (#983). The expiry budget is timed on the thread pool
+    /// from the player's pause notification, so it fires while the player loop is paused; the bridge
+    /// owns the expiration token every scope carries and cancels it when the budget is spent. Returning
+    /// to the foreground gives later scopes a fresh token. The bridge listens to the signal only while it
     /// has live scopes, so an idle bridge is not rooted by the process-wide pause notifications.
     /// Expiry behavior on devices is tracked in #266.
     /// <para>
@@ -153,10 +154,10 @@ namespace TurboHTTP.Unity.Mobile.Android
             if (plugin == null)
                 return new ValueTask<IBackgroundExecutionScope>((IBackgroundExecutionScope)null);
 
-            var scopeId = "android-" + Guid.NewGuid().ToString("N");
             try
             {
-                if (!plugin.EnsureInitialized() || !plugin.BeginGuard(scopeId, _config.GuardGraceMilliseconds))
+                // No JNI hand-off once the plugin is initialized (#983).
+                if (!plugin.EnsureInitialized())
                     return new ValueTask<IBackgroundExecutionScope>((IBackgroundExecutionScope)null);
             }
             catch
@@ -187,7 +188,7 @@ namespace TurboHTTP.Unity.Mobile.Android
             }
 
             IBackgroundExecutionScope scope = new Mobile.BackgroundExecutionScope(
-                scopeId,
+                "android-" + Guid.NewGuid().ToString("N"),
                 DateTime.UtcNow,
                 expirationToken,
                 remainingBudgetProvider: expirySignal != null
@@ -195,15 +196,6 @@ namespace TurboHTTP.Unity.Mobile.Android
                     : (Func<TimeSpan>)(() => TimeSpan.MaxValue),
                 disposeAction: () =>
                 {
-                    try
-                    {
-                        plugin.EndGuard(scopeId);
-                    }
-                    catch
-                    {
-                        // The guard is advisory; a failed end leaves only a stale map entry in the plugin.
-                    }
-
                     if (expirySignal != null)
                         ReleaseLiveScope(expirySignal);
 

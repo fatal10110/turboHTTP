@@ -12,9 +12,10 @@ namespace TurboHTTP.Transport.Tls
     /// <remarks>
     /// <para>The chain engine uses the current user's trust store (which includes the machine
     /// roots, enterprise roots and the disallowed store), at the caller's verification time, with
-    /// revocation off (decision A) and no network: cached URLs only, no AIA fetch, no automatic root
-    /// update (<see cref="PlatformCertificateVerifier"/> contract). A root the machine has not
-    /// cached yet is therefore untrusted here even where SChannel would fetch it.</para>
+    /// revocation off (decision A) and no AIA fetch. The automatic update of Windows' own root
+    /// program is not disabled (#938), but the call still asks for cached URLs only, and Microsoft
+    /// documents that flag as excluding third-party roots too. So a root the machine has not
+    /// installed yet may still be untrusted here where SChannel would fetch it.</para>
     /// <para>Test anchors (loopback fixtures only) run through a private chain engine whose
     /// exclusive root store holds exactly those anchors; production registers none.</para>
     /// <para>Every handle (stores, certificate context, engine, chain context) is released once in
@@ -34,14 +35,17 @@ namespace TurboHTTP.Transport.Tls
         private const uint CertStoreAddAlways = 4;
         private const uint UsageMatchTypeAnd = 0;
         private const uint CertChainCacheOnlyUrlRetrieval = 0x00000004;
-        private const uint CertChainDisableAuthRootAutoUpdate = 0x00000100;
         private const uint CertChainDisableAia = 0x00002000;
         private const uint AuthTypeServer = 2;
         private const uint CertChainPolicyIgnoreAllRevUnknownFlags = 0x00000F00;
         private const uint MaxCertificateBytes = 64 * 1024;
 
-        private const uint ChainFlags =
-            CertChainCacheOnlyUrlRetrieval | CertChainDisableAuthRootAutoUpdate | CertChainDisableAia;
+        /// <summary>
+        /// <c>dwFlags</c> of <c>CertGetCertificateChain</c>. No revocation flag (decision A) and no
+        /// <c>CERT_CHAIN_DISABLE_AUTH_ROOT_AUTO_UPDATE</c> (#938); both flags here only limit what
+        /// crypt32 may download, neither relaxes a check.
+        /// </summary>
+        internal const uint ChainFlags = CertChainCacheOnlyUrlRetrieval | CertChainDisableAia;
 
         private static readonly IntPtr CertStoreProvMemory = (IntPtr)2;
         private static readonly IntPtr CertChainPolicySsl = (IntPtr)4;
