@@ -20,6 +20,13 @@ namespace TurboHTTP.Tests.Transport.Http1
         private const int BodyBufferBytes = 64 * 1024;
         private const int ReaderBufferBytes = 4096;
 
+        // The pool counters below are process-wide (#1988).
+        [SetUp]
+        public void DrainFinalizers()
+        {
+            PoolLeakCheck.DrainFinalizers();
+        }
+
         [TestCase(false)]
         [TestCase(true)]
         public void EveryRead_UsesTheMemoryOverload(bool pending)

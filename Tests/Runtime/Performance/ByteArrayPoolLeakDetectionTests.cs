@@ -28,9 +28,7 @@ namespace TurboHTTP.Tests.Performance
         [SetUp]
         public void DrainFinalizers()
         {
-            GC.Collect();
-            GC.WaitForPendingFinalizers();
-            GC.Collect();
+            PoolLeakCheck.DrainFinalizers();
         }
 
         [Test]

@@ -28,9 +28,7 @@ namespace TurboHTTP.Tests.WebSocket
         public void DrainFinalizers()
         {
             // The pool counters are process wide: finalizers of earlier tests must not shift a delta mid-test.
-            GC.Collect();
-            GC.WaitForPendingFinalizers();
-            GC.Collect();
+            PoolLeakCheck.DrainFinalizers();
         }
 
         // #1138: the receive loop runs to its end without waiting (Close frame and EOF right behind the 101), on the

@@ -27,9 +27,7 @@ namespace TurboHTTP.Tests.Core
             // Undisposed responses from earlier tests abandon their pooled segments from a finalizer;
             // drain them before the baseline so a late finalizer cannot shift the delta (as in
             // ByteArrayPoolLeakDetectionTests).
-            GC.Collect();
-            GC.WaitForPendingFinalizers();
-            GC.Collect();
+            PoolLeakCheck.DrainFinalizers();
             _baseline = Active();
         }
 

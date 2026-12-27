@@ -29,6 +29,7 @@ namespace TurboHTTP.Tests.Testing
         [SetUp]
         public void SetUp()
         {
+            PoolLeakCheck.DrainFinalizers(); // the pool counters are process-wide (#1988)
             JsonModuleRegistration.EnsureRegistered();
             _path = Path.Combine(TestTempPath.Root, "turbohttp-rr-coded-" + Guid.NewGuid().ToString("N") + ".json");
         }

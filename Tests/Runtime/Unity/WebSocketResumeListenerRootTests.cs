@@ -1,4 +1,3 @@
-using System.Linq;
 using System.Reflection;
 using NUnit.Framework;
 using TurboHTTP.Unity.WebSocket;
@@ -24,45 +23,33 @@ namespace TurboHTTP.Tests.UnityModule
         {
             var install = typeof(WebSocketResumeListener).GetMethod(nameof(WebSocketResumeListener.Install),
                 StaticMembers);
-            Assert.That(install, Is.Not.Null, "WebSocketResumeListener.Install");
-
-            var hook = install.GetCustomAttribute<RuntimeInitializeOnLoadMethodAttribute>();
-            Assert.That(hook, Is.Not.Null, "[RuntimeInitializeOnLoadMethod] on Install");
-            Assert.That(hook.loadType, Is.EqualTo(RuntimeInitializeLoadType.AfterSceneLoad),
-                "installed once the first scene is loaded, so DontDestroyOnLoad has a scene to leave");
-            Assert.That(HasExplicitPreserve(install), Is.True, "explicit [Preserve] on Install");
+            // AfterSceneLoad: the first scene is loaded, so DontDestroyOnLoad has a scene to leave.
+            StrippingRoots.AssertStartupHook(install, RuntimeInitializeLoadType.AfterSceneLoad);
+            PlayerStartupState.AssertDoneAtStartup(
+                PlayerStartupState.WebSocketResumeListenerInstalled, "WebSocketResumeListener installed");
         }
 
         [Test]
         public void ListenerTypeAndPlayerMessages_ArePreserved()
         {
-            Assert.That(typeof(WebSocketResumeListener).GetCustomAttribute<PreserveAttribute>(), Is.Not.Null,
-                "[Preserve] on WebSocketResumeListener");
+            StrippingRoots.AssertPreserved(typeof(WebSocketResumeListener));
 
             var pause = typeof(WebSocketResumeListener).GetMethod(
                 nameof(WebSocketResumeListener.OnApplicationPause), InstanceMembers);
             Assert.That(pause, Is.Not.Null, "WebSocketResumeListener.OnApplicationPause(bool)");
-            Assert.That(HasExplicitPreserve(pause), Is.True, "[Preserve] on OnApplicationPause");
+            StrippingRoots.AssertPreserved(pause);
 
             var destroy = typeof(WebSocketResumeListener).GetMethod("OnDestroy", InstanceMembers);
             Assert.That(destroy, Is.Not.Null, "WebSocketResumeListener.OnDestroy");
-            Assert.That(HasExplicitPreserve(destroy), Is.True, "[Preserve] on OnDestroy");
+            StrippingRoots.AssertPreserved(destroy);
         }
 
         [Test]
         public void UnityWebSocketAssembly_IsAlwaysLinked()
         {
-            Assert.That(typeof(WebSocketResumeListener).Assembly.GetCustomAttribute<AlwaysLinkAssemblyAttribute>(),
-                Is.Not.Null,
-                "[assembly: AlwaysLinkAssembly] so UnityLinker processes TurboHTTP.Unity.WebSocket when the app " +
-                "references only TurboHTTP.WebSocket");
-        }
-
-        // RuntimeInitializeOnLoadMethodAttribute derives from PreserveAttribute, so match the exact type:
-        // GetCustomAttribute<PreserveAttribute>() would throw AmbiguousMatchException on Install (#276).
-        private static bool HasExplicitPreserve(MemberInfo member)
-        {
-            return member.GetCustomAttributes<PreserveAttribute>().Any(a => a.GetType() == typeof(PreserveAttribute));
+            StrippingRoots.AssertAlwaysLinked(typeof(WebSocketResumeListener).Assembly);
+            PlayerStartupState.AssertDoneAtStartup(
+                PlayerStartupState.WebSocketResumeListenerInstalled, "WebSocketResumeListener installed");
         }
     }
 }

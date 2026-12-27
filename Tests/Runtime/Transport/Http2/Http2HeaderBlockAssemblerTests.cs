@@ -17,13 +17,11 @@ namespace TurboHTTP.Tests.Transport.Http2
         private const int MaxFrameSize = Http2Constants.DefaultMaxFrameSize;
         private const int MaxBlockBytes = 64 * 1024;
 
-        /// <summary>Late finalizers of earlier tests' undisposed bodies must not shift a pool delta (#582).</summary>
+        // The pool counters below are process-wide (#1988).
         [SetUp]
         public void DrainFinalizers()
         {
-            GC.Collect();
-            GC.WaitForPendingFinalizers();
-            GC.Collect();
+            PoolLeakCheck.DrainFinalizers();
         }
 
         [Test]

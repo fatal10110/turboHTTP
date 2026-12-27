@@ -35,6 +35,15 @@ in `tooling.md`.
   when a warning must fail too), never `LogAssert.NoUnexpectedReceived`: that also fails on a `[Log]`
   line, such as the device runner's heartbeat (#1721; `check_repo.py logassert`). `LogAssert.Expect`
   stays fine, and a test that waits for a log from another thread waits on the recorder.
+- `ByteArrayPool.GetDiagnostics().ActiveCount` is process-wide and drops when a finalizer abandons an array
+  that an earlier test never disposed, so a collection between two reads fails a correct test (#1988). Call
+  `PoolLeakCheck.DrainFinalizers()` in `[SetUp]` or before the first read, or derive from
+  `PoolLeakCheckedFixture` (`check_repo.py poolbaseline`).
+- In a partial class, a static field built from another static field stands below it in the same file. The
+  order across files is the compiler's file order, which differs between Unity 2022.3 and 6.7 (#1996).
+- The linker of Unity 6.7 removes `[Preserve]` and `[AlwaysLinkAssembly]` themselves from an IL2CPP player
+  (#1996): assert stripping roots through `StrippingRoots`, and a hook's effect through `PlayerStartupState`
+  (`Tests/Runtime/Support/StrippingRoots.cs`).
 - Unity 2022.3's NUnit profile:
   - no `async Task` test methods ("Method has non-void return value"): write `void` tests that wrap
     the body in `AssertAsync.Run(...)`;

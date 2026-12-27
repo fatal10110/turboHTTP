@@ -2,6 +2,7 @@ using System;
 using System.Runtime.InteropServices;
 using System.Security;
 using NUnit.Framework;
+using TurboHTTP.Core;
 using TurboHTTP.Transport.Tls;
 using Win = TurboHTTP.Transport.Tls.WindowsCertificateVerifier;
 
@@ -28,7 +29,13 @@ namespace TurboHTTP.Tests.Transport.Tls
         [Test]
         public void TransportAssembly_IsCompiledWithoutUnsafeCode()
         {
-            // The C# compiler marks every module built with allowUnsafeCode as [UnverifiableCode].
+            // The C# compiler marks every module built with /unsafe as [UnverifiableCode]. Unity 6.7 passes /unsafe
+            // whatever the asmdef says (#1996), so where Core, which may never enable unsafe code
+            // (check_repo.py asmdef), has the mark too, it says nothing about Transport. The unit job compiles
+            // Transport with the asmdef's own value on every PR.
+            if (typeof(UHttpClient).Module.IsDefined(typeof(UnverifiableCodeAttribute), false))
+                TestRequirements.IgnoreEnvironment("This build compiles every assembly with /unsafe.");
+
             var module = typeof(ServerCertificateVerifier).Module;
             Assert.IsFalse(module.IsDefined(typeof(UnverifiableCodeAttribute), false),
                 "TurboHTTP.Transport must keep allowUnsafeCode false (#860)");

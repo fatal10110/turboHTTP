@@ -19,6 +19,13 @@ namespace TurboHTTP.Tests.Pipeline
         private const int BodyBytes = 20 * 1024 * 1024;
         private const int DataReads = BodyBytes / SegmentedBuffer.DefaultSegmentSize;
 
+        // The pool counters below are process-wide (#1988).
+        [SetUp]
+        public void DrainFinalizers()
+        {
+            PoolLeakCheck.DrainFinalizers();
+        }
+
         [TestCase(true)]
         [TestCase(false)]
         public void TwentyMiBBody_IsNotCopiedAfterTheRead(bool declaredLength)

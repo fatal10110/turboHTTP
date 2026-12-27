@@ -21,8 +21,6 @@ namespace TurboHTTP.Tests.Performance
     /// </summary>
     public sealed partial class StreamingAllocationGateTests
     {
-        private static readonly byte[] s_deflatePayload = CompressZlib(s_decompressedPayload);
-
         // Same per-read budget as the trailer-free HTTP/2 read: trailers arrive once, after the data, and
         // must not add a per-read cost.
         [UnityTest]

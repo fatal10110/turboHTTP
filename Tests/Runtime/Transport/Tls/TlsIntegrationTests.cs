@@ -88,8 +88,8 @@ namespace TurboHTTP.Tests.Transport.Tls
                 var response = await SendWithGuardedTimeoutAsync(client, TlsPublicHostTests.ValidChainUrl);
                 Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
 
-                var providerName = TryGetProviderName(pool, ValidChainHost);
-                Assert.IsNotNull(providerName, "Expected to capture TLS provider name from pooled connection");
+                string providerName = AlpnAssert
+                    .ConnectionTo(transport, pool, TlsBackend.Auto, ValidChainHost, 443).Provider.ProviderName;
 
 #if UNITY_EDITOR || UNITY_STANDALONE_WIN || UNITY_STANDALONE_OSX
                 Assert.AreEqual("SslStream", providerName);
@@ -121,10 +121,9 @@ namespace TurboHTTP.Tests.Transport.Tls
                 var response = await SendWithGuardedTimeoutAsync(client, Http2ProbeUrl);
                 Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
 
-                bool usedHttp2 = TryHasHttp2Connection(transport, ValidChainHost, 443);
-                string negotiatedAlpn = TryGetNegotiatedAlpn(pool, ValidChainHost);
                 // #413: h2 where the pool's provider can negotiate ALPN, else the asserted HTTP/1.1 fallback.
-                AlpnAssert.UsedHttp2(PoolProvider(pool, ValidChainHost), negotiatedAlpn, usedHttp2, ValidChainHost);
+                var (provider, alpn, usedHttp2) = AlpnAssert.ConnectionTo(transport, pool, TlsBackend.Auto, ValidChainHost, 443);
+                AlpnAssert.UsedHttp2(provider, alpn, usedHttp2, ValidChainHost);
             });
         }
 
@@ -153,33 +152,6 @@ namespace TurboHTTP.Tests.Transport.Tls
                     $"Integration request to {url} timed out or was canceled in this environment: {ex.Message}");
                 throw;
             }
-        }
-
-        private static string TryGetProviderName(TcpConnectionPool pool, string hostFragment)
-        {
-            return pool.TryGetTlsProviderName(hostFragment, out var providerName)
-                ? providerName
-                : null;
-        }
-
-        private static ITlsProvider PoolProvider(TcpConnectionPool pool, string hostFragment)
-        {
-            string providerName = TryGetProviderName(pool, hostFragment);
-            Assert.IsNotNull(providerName, "Expected to capture TLS provider name from pooled connection");
-            return TlsProviderSelector.GetProvider(
-                providerName == "BouncyCastle" ? TlsBackend.BouncyCastle : TlsBackend.SslStream);
-        }
-
-        private static string TryGetNegotiatedAlpn(TcpConnectionPool pool, string hostFragment)
-        {
-            return pool.TryGetNegotiatedAlpnProtocol(hostFragment, out var negotiatedAlpn)
-                ? negotiatedAlpn
-                : null;
-        }
-
-        private static bool TryHasHttp2Connection(RawSocketTransport transport, string host, int port)
-        {
-            return transport.HasHttp2Connection(host, port);
         }
     }
 }

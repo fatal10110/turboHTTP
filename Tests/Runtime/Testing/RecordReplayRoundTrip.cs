@@ -42,6 +42,7 @@ namespace TurboHTTP.Tests.Testing
         {
             var inner = new ScriptedTransport();
             using var transport = new RecordReplayTransport(inner, Options(RecordReplayMode.Record));
+            PoolLeakCheck.DrainFinalizers(); // the pool counters are process-wide (#1988)
             foreach (var (request, response) in exchanges)
             {
                 inner.Next = response;

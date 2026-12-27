@@ -22,6 +22,13 @@ namespace TurboHTTP.Tests.WebSocket
         // Guard only: it never synchronizes the test.
         private static readonly TimeSpan Guard = TimeSpan.FromSeconds(20);
 
+        // The pool counters below are process-wide (#1988).
+        [SetUp]
+        public void DrainFinalizers()
+        {
+            PoolLeakCheck.DrainFinalizers();
+        }
+
         [Test]
         public void Pump_EventOnly_HandsOverThePooledArray_AndReturnsItOnceBeforeTheNextMessage([Values] bool handlerThrows)
         {
