@@ -348,10 +348,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   IPv6 literal without brackets or zone. Device validation is pending (#1621).
 - An interface name as the zone id of an IPv6 literal (`http://[fe80::1%25eth0]/`, `ws://` alike) is dialled
   as that interface's index; Mono failed it with `Invalid arguments`. A name that matches no interface, or a zone
-  id that is not 1 to 64 RFC 3986 unreserved characters, fails with `InvalidRequest`. On Windows use the number.
-  Not confirmed in a player on a real link-local address (#825, #1621).
+  id longer than 64 characters or with characters other than RFC 3986 unreserved ones, fails with
+  `InvalidRequest`; an empty zone id counts as no zone. On Windows use the number. Not confirmed in a player on a
+  real link-local address (#825, #1621).
 - `FileDownloader`: on Windows, a destination whose `.part` path is over the runtime's path limit now fails with
-  `PathTooLongException` before the request, instead of `DirectoryNotFoundException` after it (#1497).
+  `PathTooLongException` before the request, instead of `DirectoryNotFoundException` after it. Not yet run on
+  Windows (#1497).
 - HTTP/2 no longer sends the body of an `Expect: 100-continue` request when the final response arrives before
   the wait for the 100 has started.
 - `ProxySettings.Validate` rejects a password that `NetworkCredential` cuts at a NUL, instead of the client

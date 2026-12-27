@@ -317,8 +317,7 @@ A release candidate adds the certification matrix (item 8): the Win64 standalone
    resume timer was confirmed; without one the player is stopped anyway. A test that ends inconclusive because no
    freeze longer than the pong timeout started with a Ping outstanding is named, and the run exits 4: neither a
    pass nor a product failure; run it again. A cycle counts only when the state reads `T` after the STOP and again
-   after
-   `bg`; the run exits 1 when a requested cycle did not count, or when no READY line was seen (the filter selected
+   after `bg`; the run exits 1 when a requested cycle did not count, or when no READY line was seen (the filter selected
    no suspend test). The player is resumed on every way out, Ctrl-C included, and a timer started on the device
    resumes it 60 s after `bg` when adb is lost while it is stopped (`needs-device-validation`); no STOP is sent
    before the device confirmed that timer. The driver's adb calls are bounded to 10 s each: with a hung adb the
