@@ -8,6 +8,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using NUnit.Framework;
 using TurboHTTP.Core;
+using TurboHTTP.Core.Internal;
 using TurboHTTP.Transport.Tls;
 using TurboHTTP.WebSocket;
 using TurboHTTP.WebSocket.Transport;
@@ -33,12 +34,14 @@ namespace TurboHTTP.Tests.WebSocket
         {
             _savedPlatformPolicy = CleartextTrafficPolicy.PlatformPolicy;
             CleartextTrafficPolicy.PlatformPolicy = null;
+            InterfaceZone.Lookup = name => name == "en0" ? 7u : 0u;
         }
 
         [TearDown]
         public void TearDown()
         {
             CleartextTrafficPolicy.PlatformPolicy = _savedPlatformPolicy;
+            InterfaceZone.Lookup = null;
         }
 
         [Test]
@@ -73,10 +76,10 @@ namespace TurboHTTP.Tests.WebSocket
             }, Bound);
 
             lock (resolved)
-                CollectionAssert.AreEqual(new[] { "fe80::1%en0" }, resolved);
+                CollectionAssert.AreEqual(new[] { "fe80::1%7" }, resolved);
         }
 
-        [TestCase("[fe80::1%25en0]", "fe80::1%en0", "fe80::1")]
+        [TestCase("[fe80::1%25en0]", "fe80::1%7", "fe80::1")]
         [TestCase("[::1]", "::1", "::1")]
         [TestCase("127.0.0.1", "127.0.0.1", "127.0.0.1")]
         [TestCase("Example.COM", "example.com", "example.com")]
@@ -171,7 +174,7 @@ namespace TurboHTTP.Tests.WebSocket
                 Bound);
 
             lock (resolved)
-                CollectionAssert.AreEqual(new[] { "fe80::1%en0" }, resolved);
+                CollectionAssert.AreEqual(new[] { "fe80::1%7" }, resolved);
         }
 
         [Test]
