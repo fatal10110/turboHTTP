@@ -1,5 +1,6 @@
 #pragma warning disable UAL0010, UAL0013 // Unity 6.7 domain-reload analyzer (#1327)
 using System;
+using System.Buffers.Binary;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Globalization;
@@ -55,6 +56,10 @@ namespace TurboHTTP.Transport.Http2
 
         // Stream management
         private readonly Http2ActiveStreams _activeStreams;
+
+        /// <summary>The streamed bodies the peer ended before they were read (#406).</summary>
+        internal Http2EndedBodies EndedBodies { get; } = new Http2EndedBodies();
+
         // Entries in _activeStreams (OpenStreamCount), Interlocked: raised before a stream is added and lowered
         // after it was removed, by the caller that removed it, so it is never below the table's own count.
         private int _openStreamCount;
@@ -195,6 +200,10 @@ namespace TurboHTTP.Transport.Http2
 
         /// <summary>The connection-level receive window the connection tops itself up to (#679).</summary>
         internal int ConnectionReceiveWindowTarget => _receiveWindow.Target;
+
+        /// <summary>Flow-controlled bytes the unread response bodies of this connection hold.</summary>
+        internal long ConnectionBufferedBytes => _receiveWindow.BufferedBytes;
+
         internal long StallTimeoutMilliseconds => _stallTimeoutMs;
 
         /// <summary><see cref="StreamingOptions.StreamingResponseIdleTimeoutMs"/> of this connection (0: off, #1227).</summary>
@@ -358,9 +367,9 @@ namespace TurboHTTP.Transport.Http2
         }
 
         /// <summary>
-        /// Initialize the HTTP/2 connection: send preface + SETTINGS and start the read loop. Returns without
-        /// waiting for the server: RFC 9113 Section 3.4 lets the client send requests right after its preface
-        /// (#714). <paramref name="ct"/> covers these writes only. The connection itself fails later when the
+        /// Initialize the HTTP/2 connection: send preface + SETTINGS, raise the connection receive window and start
+        /// the read loop. Returns without waiting for the server: RFC 9113 Section 3.4 lets the client send
+        /// requests right after its preface (#714). <paramref name="ct"/> covers these writes only. The connection itself fails later when the
         /// server's preface is invalid or its SETTINGS ACK is missing at the deadline
         /// (<see cref="WatchSettingsAckAsync"/>).
         /// </summary>
@@ -374,10 +383,11 @@ namespace TurboHTTP.Transport.Http2
             // 1. Write connection preface
             await _codec.WritePrefaceAsync(ct).ConfigureAwait(false);
 
-            // 2. Send initial SETTINGS frame. Its payload does not fit a control frame's 8-byte struct, so it
-            // goes straight through the codec, with the frame writer's failure policy (#695): a failed write
-            // fails the connection (FailConnectionAfterWriteError). No lock: the read loop and every other
-            // writer start only after it.
+            // 2. Send the initial SETTINGS frame, then one WINDOW_UPDATE that raises the connection window
+            // (Http2ReceiveWindow.TakeInitialCredit). Both go straight through the codec: the SETTINGS payload does
+            // not fit a control frame's 8-byte struct, and ct covers these writes, not the connection token. They keep
+            // the frame writer's failure policy (#695): a failed write fails the connection
+            // (FailConnectionAfterWriteError). No lock: the read loop and every other writer start only after them.
             byte[] settingsPayload = _localSettings.SerializeClientSettings();
             try
             {
@@ -388,6 +398,19 @@ namespace TurboHTTP.Transport.Http2
                         settingsPayload,
                         ct)
                     .ConfigureAwait(false);
+
+                int connectionCredit = _receiveWindow.TakeInitialCredit();
+                if (connectionCredit > 0)
+                {
+                    BinaryPrimitives.WriteInt32BigEndian(_controlFramePayload, connectionCredit);
+                    await _codec.WriteFrameAsync(
+                            Http2FrameType.WindowUpdate,
+                            Http2FrameFlags.None,
+                            0,
+                            new ReadOnlyMemory<byte>(_controlFramePayload, 0, sizeof(int)),
+                            ct)
+                        .ConfigureAwait(false);
+                }
             }
             catch (Exception ex)
             {

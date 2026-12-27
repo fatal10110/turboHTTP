@@ -331,7 +331,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                 Payload = Array.Empty<byte>(),
                 Length = 0
             }, ct);
-            await serverCodec.ReadFrameAsync(16384, ct);
+            await serverCodec.ReadClientSettingsAckAsync(ct);
         }
 
         private static SemaphoreSlim GetWriteLock(Http2Connection conn)

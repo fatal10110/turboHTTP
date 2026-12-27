@@ -13,14 +13,14 @@ namespace TurboHTTP.Tests.Performance
     [TestFixture]
     public sealed class Http2DownloadAllocationTests
     {
-        // Half the default 65535-byte stream window, the credit batch (#725).
-        private const int WindowUpdateThreshold = 32767;
+        // Half the default 1 MiB stream window (#406), the credit batch (#725).
+        private const int WindowUpdateThreshold = 512 * 1024;
 
         // Unoptimized code (the unit job's shadow build is a Debug build) allocates the state machine of each
-        // body read (184 B), and 368 B of them for each WINDOW_UPDATE write: one stream update per two frames on the
-        // reader, 368 B per frame together, and one connection update per 32 frames on the read loop, 11 B per
+        // body read (184 B), and 368 B of them for each WINDOW_UPDATE write: one stream update per 32 frames on the
+        // reader, 188 B per frame together, and one connection update per 32 frames on the read loop, 11 B per
         // frame. The margins stay below the smallest managed object (24 B). Optimized code allocates neither.
-        private const long UnoptimizedReaderBytesPerFrame = 384;
+        private const long UnoptimizedReaderBytesPerFrame = 204;
         private const long UnoptimizedReadLoopBytesPerFrame = 20;
 
         [Test]

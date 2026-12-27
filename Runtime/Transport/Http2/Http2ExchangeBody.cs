@@ -45,6 +45,9 @@ namespace TurboHTTP.Transport.Http2
         // that waits for the next chunk arms _idleReadTokenSource (linked to the reader's token) for this
         // long; when it fires first, the body faults with a Timeout and the stream is reset (CANCEL).
         private int _idleReadTimeoutMs;
+        // The caller reads this body itself and may leave it unread (#406); a buffered response is collected at once.
+        // Written in Start and Reset only.
+        private bool _isStreamed;
         // Guarded by _idleReadGate; disposed only under it, by the arm (replacing it) or by cleanup.
         private readonly object _idleReadGate = new object();
         private CancellationTokenSource _idleReadTokenSource;
@@ -98,7 +101,8 @@ namespace TurboHTTP.Transport.Http2
             _connection = connection;
             _streamId = _stream.StreamId;
             _bufferCapacity = connection.PerStreamReceiveBufferBytes;
-            _idleReadTimeoutMs = _stream.IsStreamingResponseRequested ? connection.StreamingResponseIdleTimeoutMs : 0;
+            _isStreamed = _stream.IsStreamingResponseRequested;
+            _idleReadTimeoutMs = _isStreamed ? connection.StreamingResponseIdleTimeoutMs : 0;
             if (segmentPool != null)
                 _queue.Reset(segmentPool);
             Interlocked.Exchange(ref _lastConsumptionTick, Http2MonotonicClock.GetTimestamp());
@@ -127,6 +131,7 @@ namespace TurboHTTP.Transport.Http2
             _streamId = 0;
             _bufferCapacity = 0;
             _idleReadTimeoutMs = 0;
+            _isStreamed = false;
             _trailersSettled = false;
             _trailers = null;
             _trailersError = null;
@@ -186,6 +191,7 @@ namespace TurboHTTP.Transport.Http2
 
                 Volatile.Write(ref _terminalState, TerminalStateDetached);
                 _source.MarkDisposed(Task.CompletedTask);
+                UntrackEndedBody();
             }
 
             List<Http2ResponseBodyChunk> detachedChunks = null;
@@ -301,6 +307,7 @@ namespace TurboHTTP.Transport.Http2
 
                             // The queue completed normally, but a detach or an abort racing that completion took the
                             // body, so this reader may not have seen all of it.
+                            _source.ThrowIfDisposed();
                             throw new ObjectDisposedException(nameof(Http2ResponseBodySource));
                         }
 
@@ -575,6 +582,20 @@ namespace TurboHTTP.Transport.Http2
 
             _queue.Complete();
             SettleTrailers(HttpHeaders.Empty, null);
+
+            if (_isStreamed && Volatile.Read(ref _bufferedBytes) > 0)
+            {
+                _connection.EndedBodies.Add(_streamId, _stream);
+                // A cleanup or a detach that ran in between removed nothing: both mark the body disposed first.
+                if (_source.IsDisposed)
+                    UntrackEndedBody();
+            }
+        }
+
+        private void UntrackEndedBody()
+        {
+            if (_isStreamed)
+                _connection.EndedBodies.Remove(_streamId);
         }
 
         internal void SetTrailers(HttpHeaders trailers) => SettleTrailers(trailers ?? HttpHeaders.Empty, null);
@@ -644,16 +665,37 @@ namespace TurboHTTP.Transport.Http2
 
         internal bool IsStalled(long nowTick, long stallTimeoutMs)
         {
-            if (Volatile.Read(ref _terminalState) != TerminalStateActive)
-                return false;
+            return Volatile.Read(ref _terminalState) == TerminalStateActive && IsUnreadSince(nowTick, stallTimeoutMs);
+        }
 
-            if (Volatile.Read(ref _bufferedBytes) <= 0)
-                return false;
+        private bool IsUnreadSince(long nowTick, long timeoutMs) =>
+            Volatile.Read(ref _bufferedBytes) > 0 &&
+            Http2MonotonicClock.HasElapsedMilliseconds(LastConsumptionTick, nowTick, timeoutMs);
 
-            return Http2MonotonicClock.HasElapsedMilliseconds(
-                LastConsumptionTick,
-                nowTick,
-                stallTimeoutMs);
+        /// <summary>
+        /// Drops a body that arrived to its end and whose buffered data nobody read for the stall timeout; the
+        /// reader gets the stall error (#406). For the stall scan of a connection whose buffer budget is used up:
+        /// otherwise such a body is kept until the caller reads or disposes it. The caller holds a lease.
+        /// </summary>
+        internal void AbortEndedBodyIfStalled(long nowTick, long stallTimeoutMs)
+        {
+            lock (_cleanupGate)
+            {
+                if (_source.IsDisposed ||
+                    Volatile.Read(ref _terminalState) != TerminalStateCompleted ||
+                    !IsUnreadSince(nowTick, stallTimeoutMs))
+                {
+                    return;
+                }
+
+                // In this order, and all before the buffers go: a reader that finds the queue empty then gets the stall
+                // error instead of taking a cut body for a whole one.
+                _source.FaultError = Http2Connection.CreateStallTimeoutError(stallTimeoutMs);
+                _source.MarkDisposed();
+                Volatile.Write(ref _terminalState, TerminalStateAborted);
+            }
+
+            _ = BeginCleanup();
         }
 
         // Not async and never waits (#725): the read that finished the chunk returns its bytes at once, and a
@@ -694,6 +736,7 @@ namespace TurboHTTP.Transport.Http2
                 }
 
                 _source.MarkDisposed();
+                UntrackEndedBody();
                 var cleanup = CleanupAsync(sendRst, terminalState);
                 _source.MarkDisposed(cleanup);
                 return cleanup;

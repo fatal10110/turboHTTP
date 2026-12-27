@@ -317,7 +317,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                 using var cts = new CancellationTokenSource(10000);
                 var duplex = new TestDuplexStream();
                 var clientStream = new PostWriteHoldStream(duplex.ClientStream);
-                var conn = new Http2Connection(clientStream, new Http2Options(), new StreamingOptions());
+                var conn = new Http2Connection(clientStream, new Http2Options { InitialWindowSize = 65535 }, new StreamingOptions());
                 var serverCodec = new Http2FrameCodec(duplex.ServerStream);
                 var response = new StrongBox<Task<UHttpStreamingResponse>>();
                 try
@@ -601,7 +601,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                     Payload = Array.Empty<byte>(),
                     Length = 0
                 }, ct);
-                await serverCodec.ReadFrameAsync(16384, ct);
+                await serverCodec.ReadClientSettingsAckAsync(ct);
             }, ct);
 
             await conn.InitializeAndAwaitSettingsAckAsync(ct);

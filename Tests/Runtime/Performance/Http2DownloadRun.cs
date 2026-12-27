@@ -254,6 +254,16 @@ namespace TurboHTTP.Tests.Performance
                 return default;
             }
 
+            // RFC 9113 Section 6.9.2: SETTINGS_INITIAL_WINDOW_SIZE sets the stream window, not the connection's.
+            private void ApplySettings(ReadOnlySpan<byte> payload)
+            {
+                for (; payload.Length >= 6; payload = payload.Slice(6))
+                {
+                    if (((payload[0] << 8) | payload[1]) == (int)Http2SettingId.InitialWindowSize)
+                        _streamWindow = (payload[2] << 24) | (payload[3] << 16) | (payload[4] << 8) | payload[5];
+                }
+            }
+
             // The client writes the preface and each frame of this run with one call.
             private void OnClientWrite(ReadOnlySpan<byte> bytes)
             {
@@ -266,6 +276,10 @@ namespace TurboHTTP.Tests.Performance
                     // HPACK static index 8: ":status: 200".
                     AppendFrame(Http2FrameType.Headers, Http2FrameFlags.EndHeaders, StreamId, new byte[] { 0x88 });
                     Signal();
+                }
+                else if (type == Http2FrameType.Settings)
+                {
+                    ApplySettings(bytes.Slice(FrameHeaderBytes));
                 }
                 else if (type == Http2FrameType.WindowUpdate)
                 {

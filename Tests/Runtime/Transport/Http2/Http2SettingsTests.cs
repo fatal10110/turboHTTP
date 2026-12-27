@@ -29,14 +29,14 @@ namespace TurboHTTP.Tests.Transport.Http2
             // 4 settings x 6 bytes each = 24 bytes: MAX_FRAME_SIZE at its default 16384 is not sent.
             Assert.AreEqual(24, payload.Length);
 
-            // Third setting: InitialWindowSize (0x0004) = 65535
+            // Third setting: InitialWindowSize (0x0004) = 1 MiB
             int initialWindowOffset = 12;
             var initialWindowId = (Http2SettingId)((payload[initialWindowOffset] << 8) | payload[initialWindowOffset + 1]);
             uint initialWindowValue = ((uint)payload[initialWindowOffset + 2] << 24) | ((uint)payload[initialWindowOffset + 3] << 16) |
                                       ((uint)payload[initialWindowOffset + 4] << 8) | payload[initialWindowOffset + 5];
 
             Assert.AreEqual(Http2SettingId.InitialWindowSize, initialWindowId);
-            Assert.AreEqual(65535u, initialWindowValue);
+            Assert.AreEqual(1024u * 1024u, initialWindowValue);
 
             // Fourth setting: MaxHeaderListSize (0x0006) = 65536
             int maxHeaderListOffset = 18;

@@ -536,7 +536,8 @@ namespace TurboHTTP.Tests.Transport.Http2
                 // The server only writes within the windows the client's reads reopen, so the client's
                 // read progress covers the server too.
                 var serverTask = Task.Run(
-                    () => SendBodyHonoringFlowControlAsync(serverCodec, headers.StreamId, total, watchdog.Token),
+                    () => SendBodyHonoringFlowControlAsync(
+                        serverCodec, headers.StreamId, total, conn.ConnectionReceiveWindowTarget, watchdog.Token),
                     watchdog.Token);
 
                 long received = await watchdog.ReadToEndAsync(response.Body, new byte[64 * 1024]);
@@ -696,11 +697,10 @@ namespace TurboHTTP.Tests.Transport.Http2
 
         /// <summary>Sends <paramref name="total"/> zero bytes in DATA frames within the peer's windows.</summary>
         private static async Task SendBodyHonoringFlowControlAsync(
-            Http2FrameCodec serverCodec, int streamId, long total, CancellationToken ct)
+            Http2FrameCodec serverCodec, int streamId, long total, long connectionWindow, CancellationToken ct)
         {
             var payload = new byte[16384];
-            long connectionWindow = 65535;
-            long streamWindow = 65535;
+            long streamWindow = Http2Options.DefaultInitialWindowSize;
             long remaining = total;
             while (remaining > 0)
             {

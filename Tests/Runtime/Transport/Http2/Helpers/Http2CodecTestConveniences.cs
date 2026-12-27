@@ -64,6 +64,23 @@ namespace TurboHTTP.Tests
         }
 
         /// <summary>
+        /// Server side of a handshake: reads the client's SETTINGS ACK. The WINDOW_UPDATE that raises the
+        /// connection window comes before it (#406) and is dropped; any other frame throws.
+        /// </summary>
+        public static async Task ReadClientSettingsAckAsync(this Http2FrameCodec codec, CancellationToken ct)
+        {
+            while (true)
+            {
+                var frame = await codec.ReadFrameAsync(16384, ct).ConfigureAwait(false);
+                if (frame.Type == Http2FrameType.Settings && frame.HasFlag(Http2FrameFlags.Ack))
+                    return;
+                if (frame.Type != Http2FrameType.WindowUpdate || frame.StreamId != 0)
+                    throw new InvalidOperationException(
+                        "Expected the client's SETTINGS ACK, received " + frame.Type + " on stream " + frame.StreamId + ".");
+            }
+        }
+
+        /// <summary>
         /// Writes <paramref name="frame"/>'s first <see cref="Http2Frame.Length"/> payload bytes through the
         /// transport's typed overload (the transport writes payloads it already holds as memory).
         /// </summary>

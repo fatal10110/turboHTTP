@@ -18,13 +18,18 @@ namespace TurboHTTP.Tests.Transport.Http2
     [TestFixture]
     public class Http2FlowControlTests
     {
+        // Both windows at RFC 9113 Section 6.9.2's initial value: the frame counts below are small, and with this
+        // connection budget the handshake raises nothing (#406).
+        private const int ProtocolWindow = Http2Constants.DefaultInitialWindowSize;
+
         private async Task<(Http2Connection conn, Stream serverStream, TestDuplexStream duplex)>
             CreateInitializedConnectionAsync(CancellationToken ct = default, Http2Options options = null)
         {
             var duplex = new TestDuplexStream();
             var conn = new Http2Connection(
                 duplex.ClientStream,
-                options ?? new Http2Options(), new StreamingOptions());
+                options ?? new Http2Options { InitialWindowSize = ProtocolWindow },
+                new StreamingOptions { MaxConnectionBufferedBytes = ProtocolWindow });
 
             var serverCodec = new Http2FrameCodec(duplex.ServerStream);
             var serverTask = Task.Run(async () =>
@@ -54,7 +59,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                     Payload = Array.Empty<byte>(),
                     Length = 0
                 }, ct);
-                var clientAck = await serverCodec.ReadFrameAsync(16384, ct);
+                await serverCodec.ReadClientSettingsAckAsync(ct);
             }, ct);
 
             await conn.InitializeAndAwaitSettingsAckAsync(ct);
@@ -474,7 +479,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                         Length = 0
                     }, cts.Token);
 
-                    var clientAck = await serverCodec.ReadFrameAsync(16384, cts.Token);
+                    await serverCodec.ReadClientSettingsAckAsync(cts.Token);
                 }, cts.Token);
 
                 await conn.InitializeAndAwaitSettingsAckAsync(cts.Token);
@@ -585,7 +590,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                         Length = 0
                     }, cts.Token);
 
-                    await serverCodec.ReadFrameAsync(16384, cts.Token);
+                    await serverCodec.ReadClientSettingsAckAsync(cts.Token);
                 }, cts.Token);
 
                 await conn.InitializeAndAwaitSettingsAckAsync(cts.Token);

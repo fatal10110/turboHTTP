@@ -79,7 +79,7 @@ namespace TurboHTTP.Tests.Transport.Http1
         {
             using var conn = new Http2Connection(
                 Stream.Null,
-                new Http2Options(),
+                new Http2Options { InitialWindowSize = 65535 }, // below the preferred capacity, so that one applies
                 new StreamingOptions { DefaultStreamingReceiveBufferBytes = 1 });
             Assert.AreEqual(new StreamingOptions().DefaultHttp2PerStreamReceiveBufferBytes, conn.PerStreamReceiveBufferBytes);
         }
