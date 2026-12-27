@@ -26,7 +26,10 @@ namespace TurboHTTP.Transport.BouncyCastle
     /// <list type="bullet">
     /// <item><c>_protocolLock</c> guards every call into <see cref="TlsClientProtocol"/>. Each call
     /// is CPU-only in non-blocking mode (record encryption/decryption, buffer moves); no I/O and no
-    /// <c>await</c> happens while it is held.</item>
+    /// <c>await</c> happens while it is held. The one exception is the platform certificate verifier,
+    /// which the engine calls synchronously: during the handshake that input runs on a verifier thread
+    /// (<see cref="PlatformVerifierThread"/>, #923), which is then the only thread that may touch the
+    /// engine and the read buffer.</item>
     /// <item><c>_writeGate</c> serialises ciphertext output on the inner stream so TLS records
     /// leave in the order the engine produced them. Whoever holds it drains the engine's output
     /// queue, including records produced by the read path (alerts, key updates); see
@@ -127,6 +130,13 @@ namespace TurboHTTP.Transport.BouncyCastle
         [UnityEngine.Scripting.Preserve]
         internal TimeSpan BufferReleaseBound { get; [UnityEngine.Scripting.Preserve] set; } = TimeSpan.FromSeconds(2);
 
+        /// <summary>
+        /// Bounds for the platform certificate verifier (#923). Settable for tests, like
+        /// <see cref="MaxPendingOutputBytes"/>; set before the handshake.
+        /// </summary>
+        [UnityEngine.Scripting.Preserve]
+        internal PlatformVerifierLimits VerifierLimits { get; [UnityEngine.Scripting.Preserve] set; } = PlatformVerifierLimits.Default;
+
         internal BouncyCastleTlsStream(Stream inner)
         {
             _inner = inner ?? throw new ArgumentNullException(nameof(inner));
@@ -150,12 +160,19 @@ namespace TurboHTTP.Transport.BouncyCastle
         /// BouncyCastle exception propagates unchanged for the provider to classify.
         /// </summary>
         /// <remarks>
-        /// Takes no token: the provider cancels by disposing the inner stream, so a cancel never
-        /// leaves a half-written record (#936).
+        /// <para>Takes no token: the provider cancels by disposing the inner stream, so a cancel never
+        /// leaves a half-written record (#936).</para>
+        /// <para>Input that may reach the platform certificate verifier is processed on a verifier
+        /// thread, so no pool thread is blocked while it runs or while it waits for a slot (#923). A
+        /// verifier that outlives its bound fails the handshake with bad_certificate, but no alert can be
+        /// sent: the stuck thread still holds the engine. The connection is closed.</para>
         /// </remarks>
         internal async Task HandshakeAsync(TlsClient client)
         {
             EnterRead();
+            bool verifierPending = TurboTlsAuthentication.UsesPlatformVerifier;
+            // Set when a verifier thread that never returned kept the engine and the read path.
+            bool inputAbandoned = false;
             try
             {
                 lock (_protocolLock)
@@ -186,9 +203,25 @@ namespace TurboHTTP.Transport.BouncyCastle
                         throw new IOException("The server closed the connection during the TLS handshake.");
                     }
 
-                    lock (_protocolLock)
+                    if (verifierPending && CompletesRecord(ciphertext, read))
                     {
-                        _protocol.OfferInput(ciphertext, 0, read);
+                        var outcome = await PlatformVerifierThread.RunAsync(
+                            new HandshakeInput(this, ciphertext, read), VerifierLimits).ConfigureAwait(false);
+                        if (outcome == PlatformVerifierStepOutcome.Abandoned)
+                        {
+                            inputAbandoned = true;
+                            throw new TlsFatalAlert(AlertDescription.bad_certificate,
+                                "Server certificate chain is invalid: " + PlatformVerifierRunner.TimedOutDetail);
+                        }
+
+                        verifierPending = outcome != PlatformVerifierStepOutcome.Reached;
+                    }
+                    else
+                    {
+                        lock (_protocolLock)
+                        {
+                            _protocol.OfferInput(ciphertext, 0, read);
+                        }
                     }
 
                     await FlushPendingOutputAsync().ConfigureAwait(false);
@@ -196,23 +229,70 @@ namespace TurboHTTP.Transport.BouncyCastle
             }
             catch
             {
-                // RFC 8446 section 6.2: a locally detected fatal error is reported with an alert.
-                // The engine queued it in its output buffer; deliver it if the socket still works.
-                try
+                // One clause: under IL2CPP a later clause catches what a filtered one throws (#320).
+                // With inputAbandoned the verifier thread holds _protocolLock and the read path
+                // (HandshakeInput gives the latter back): nothing here may wait for either.
+                if (!inputAbandoned)
                 {
-                    await FlushPendingOutputAsync().ConfigureAwait(false);
-                }
-                catch
-                {
-                    // Best effort only: the original failure is what the caller needs.
+                    // RFC 8446 section 6.2: a locally detected fatal error is reported with an alert.
+                    // The engine queued it in its output buffer; deliver it if the socket still works.
+                    try
+                    {
+                        await FlushPendingOutputAsync().ConfigureAwait(false);
+                    }
+                    catch
+                    {
+                        // Best effort only: the original failure is what the caller needs.
+                    }
+
+                    ExitRead();
                 }
 
-                ExitRead();
                 Abort();
                 throw;
             }
 
             ExitRead();
+        }
+
+        /// <summary>
+        /// True when the engine would process at least one record with this input. Input that only adds to
+        /// a partial record cannot reach the verifier, so it needs no verifier thread.
+        /// </summary>
+        private bool CompletesRecord(byte[] ciphertext, int count)
+        {
+            lock (_protocolLock)
+            {
+                return _protocol.CompletesRecord(ciphertext, count);
+            }
+        }
+
+        /// <summary>Handshake ciphertext offered to the engine on a verifier thread (#923).</summary>
+        private sealed class HandshakeInput : IPlatformVerifierStep
+        {
+            private readonly BouncyCastleTlsStream _stream;
+            private readonly byte[] _ciphertext;
+            private readonly int _count;
+
+            internal HandshakeInput(BouncyCastleTlsStream stream, byte[] ciphertext, int count)
+            {
+                _stream = stream;
+                _ciphertext = ciphertext;
+                _count = count;
+            }
+
+            public void Execute()
+            {
+                // Canceled while it waited for a slot: do not start a verification nobody waits for.
+                _stream.ThrowIfDisposed();
+                lock (_stream._protocolLock)
+                {
+                    _stream._protocol.OfferInput(_ciphertext, 0, _count);
+                }
+            }
+
+            // The engine reads the pooled buffer in place, so the read path stayed with this thread.
+            public void OnAbandonedStepEnded() => _stream.ExitRead();
         }
 
         public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
@@ -826,6 +906,20 @@ namespace TurboHTTP.Transport.BouncyCastle
         private sealed class InputTrackingClientProtocol : TlsClientProtocol
         {
             internal int QueuedRecordBytes => m_inputBuffers.Available;
+
+            /// <summary>True when the queue plus <paramref name="input"/> holds a whole record.</summary>
+            internal bool CompletesRecord(byte[] input, int count)
+            {
+                int queued = m_inputBuffers.Available;
+                if (queued + count < RecordFormat.FragmentOffset)
+                    return false;
+
+                var header = new byte[RecordFormat.FragmentOffset];
+                int fromQueue = m_inputBuffers.Peek(header);
+                Buffer.BlockCopy(input, 0, header, fromQueue, header.Length - fromQueue);
+                int length = (header[RecordFormat.LengthOffset] << 8) | header[RecordFormat.LengthOffset + 1];
+                return queued + count >= RecordFormat.FragmentOffset + length;
+            }
         }
 
         private bool HasPendingOutput()

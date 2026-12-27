@@ -84,9 +84,10 @@ namespace TurboHTTP.Transport.BouncyCastle
         /// blocking mode, which this provider does not use. The deadline is independent of the
         /// connect timeout (which ends when the socket is connected) and of the request timeout
         /// (<paramref name="ct"/>), which still applies: the effective bound is the smaller one.
-        /// Certificate evaluation runs inside the handshake; a deadline that expires during it
-        /// takes effect when it returns; the evaluation has its own bound (no revocation check, no
-        /// network fetch, the platform verifier call limited by <c>PlatformVerifierLimits</c>, #33, #248).
+        /// Certificate evaluation runs inside the handshake, on a verifier thread and never on a pool
+        /// thread (#923). A cancel or deadline during it abandons the handshake at once like any other;
+        /// the evaluation goes on until its own bound (no revocation check, no network fetch, the platform
+        /// verifier call limited by <c>PlatformVerifierLimits</c>, #33, #248) and its verdict is discarded.
         /// </para>
         /// <para>
         /// A fatal TLS alert (sent or received) that reports a certificate, negotiation or protocol
