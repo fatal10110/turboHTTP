@@ -36,6 +36,10 @@
 # when no READY was seen. The player is resumed on every way out (Ctrl-C included), and a timer on the device resumes
 # it 60 s after bg should adb be lost: no STOP is sent before the device confirmed that timer. With a hung adb the
 # resume is tried for about a minute, then the command that resumes the player is printed.
+# A READY line with stop-on=ping (#2002) asks for the STOP while a keep-alive Ping is outstanding: the device itself
+# then sends it on the next TURBOHTTP_SUSPEND_PING_IN_FLIGHT log line, up to 8 s after the resume timer was confirmed;
+# without one the player is stopped anyway. A test that ends inconclusive (no freeze started with a Ping outstanding)
+# is named, and the run exits 4: neither a pass nor a test failure.
 # --with-unitask (#1644) builds the UniTask adapters and their tests into the player, from the pinned commit
 # (Tools~/ci/unitask_pin.py; =local for an editor host without git, as run-tests.sh). The run exits 2 when the project
 # resolved another commit (that APK is removed) and 4 when no UniTask adapter test ran. Such an APK is kept apart from
@@ -52,7 +56,8 @@
 # stall it saves a native thread dump and the host load next to the device log. A stall flag does not change the exit
 # code: rerun the run instead of counting it.
 # Exit codes as run-tests.sh: 0 pass, 1 failures, 2 setup error, 3 Unity unavailable, 4 skip or total gate (an unfiltered
-# run is held to the Player-Android entries of Tools~/unity/skip-baseline.txt, #341, #903; or the UniTask gate above), 5 WSL interop unavailable
+# run is held to the Player-Android entries of Tools~/unity/skip-baseline.txt, #341, #903; or the UniTask gate or an
+# inconclusive suspend test, above), 5 WSL interop unavailable
 # (from WSL: cmd.exe, adb.exe or Unity.exe did not start through about two minutes of retries, wsl-interop.sh, #355),
 # 6 run stopped by one of the bounds above: not a test result.
 set -euo pipefail
@@ -781,7 +786,8 @@ stop_devlog_loop() {
 # sends that. From the kill -STOP to the last kill -CONT try this shell expands no command or process substitution:
 # bash 5.2 can skip the EXIT trap, or fail to parse the signal's trap, for a signal that arrives during one (#1889).
 # So suspend_state reads adb's answer through the file suspend_out and leaves its result in suspend_now.
-# suspend_settle_s, suspend_tries, suspend_stop_s, suspend_cont_s and suspend_resume_wait_s are the tool tests' knobs.
+# suspend_settle_s, suspend_tries, suspend_ping_s, suspend_stop_s, suspend_cont_s and suspend_resume_wait_s are the
+# tool tests' knobs.
 suspend_pid=""; suspend_seen=""; suspend_dump=""; suspend_asked=0; suspend_frozen=0; suspend_guards=0
 suspend_now=""; suspend_out="$devlog.suspend"
 suspend_settle_s="${suspend_settle_s:-1}"; suspend_tries="${suspend_tries:-10}"
@@ -796,6 +802,12 @@ suspend_call=()
 if [ "${#probe_timeout[@]}" != 0 ]; then
   suspend_call=("${probe_timeout[@]}")
   [ "$shell_timeout_s" -lt 10 ] || suspend_call[${#suspend_call[@]} - 1]=10
+fi
+# Seconds the device looks for a Ping (stop-on=ping). Two less than the call's bound: a look that outlived its call
+# could send its STOP after the cycle.
+suspend_ping=0; suspend_ping_s="${suspend_ping_s:-8}"
+if [ "${#suspend_call[@]}" != 0 ] && [ "$suspend_ping_s" -gt $((${suspend_call[${#suspend_call[@]} - 1]} - 2)) ]; then
+  suspend_ping_s=$((${suspend_call[${#suspend_call[@]} - 1]} - 2))
 fi
 suspend_adb() {
   ${suspend_call[@]+"${suspend_call[@]}"} "$adb_exe" ${adb_target[@]+"${adb_target[@]}"} "$@" 2>/dev/null | tr -d '\r'
@@ -868,6 +880,23 @@ suspend_signal() {
   done
   return 1
 }
+# Stops process $1 while a Ping is outstanding (#2002). The Pong follows a Ping after 1.5 s, less than a log poll and a
+# kill from here can take, so the device does both: it reads the newest announcement until a new one appears, then
+# sends the STOP. Bounded reads and not a log stream, which would outlive the player's last line. The echo before the
+# kill ends a look whose adb call is gone. The caller confirms the STOP, and sends its own when no Ping came.
+# mksh, the device's sh, counts SECONDS from its start. suspend_pid is set: no substitution in this shell.
+suspend_stop_at_ping() {
+  local try end=$((SECONDS + suspend_stop_s))
+  for ((try = 0; try < 2 && SECONDS < end; try++)); do
+    suspend_adb shell "p=x; while [ \$SECONDS -lt $suspend_ping_s ]; do\
+ n=\$(logcat -d -b main -t 1000 -s Unity:V | grep -o 'PING_IN_FLIGHT n=[0-9]*' | tail -n 1); n=\${n##*=};\
+ if [ \$p = x ]; then p=x\$n; elif [ x\$n != x ] && [ x\$n != \$p ]; then\
+ echo ping \$n && run-as $pkg_id kill -STOP $1; exit; fi; sleep 0.1; done; echo none" >"$suspend_out" || true
+    if grep -q '^ping ' "$suspend_out"; then return 0; fi
+    if grep -q '^none' "$suspend_out"; then break; fi  # any other answer: the call was dropped
+  done
+  return 1
+}
 # For an adb that is lost while the player is stopped (cable, adb server): a timer on the device resumes process $1
 # 60 s after its $2 s in the background. The token keeps an earlier cycle's timer from resuming a later cycle, and
 # the device prints it once the timer is started: fails when no try brought it back.
@@ -915,6 +944,9 @@ suspend_cycle() {
       "kill -STOP was sent"
   else
     suspend_pid="$pid"
+    if [ "$suspend_ping" = 1 ] && ! suspend_stop_at_ping "$pid"; then
+      echo "run-device-tests: suspend $1: no Ping in flight was seen; stopping the player without one"
+    fi
     if suspend_signal STOP "$pid"; then
       echo "run-device-tests: suspend $1: stopped pid $pid for $2 s"
       # One second at a time: a signal that arrives while bash starts a sleep does not reach it, and the trap,
@@ -954,6 +986,7 @@ drive_suspend() {
   if [[ $ready =~ \ cycles=([0-9]+) ]]; then cycles="${BASH_REMATCH[1]}"; fi
   if [[ $ready =~ \ bg=([0-9]+) ]]; then bg="${BASH_REMATCH[1]}"; fi
   if [[ $ready =~ \ gap=([0-9]+) ]]; then gap="${BASH_REMATCH[1]}"; fi
+  if [[ $ready == *" stop-on=ping"* ]]; then suspend_ping=1; else suspend_ping=0; fi
   suspend_asked=$((suspend_asked + cycles))
   for ((c = 1; c <= cycles; c++)); do
     sleep "$gap"
@@ -1265,6 +1298,10 @@ python3 "$repo/Tools~/unity/summarize_results.py" "$xml" "$baseline_key" "$is_fi
 gate=$?
 # --with-unitask: as run-tests.sh, a run in which no UniTask adapter test ran proves nothing.
 if [ "$unitask" != 0 ] && ! python3 "$repo/Tools~/ci/unitask_pin.py" check-results "$xml" && [ "$gate" = 0 ]; then
+  gate=4
+fi
+# An inconclusive suspend test passes the skip gate above (its reason names #2002), but the run proved nothing.
+if [ "$suspend" = 1 ] && ! python3 "$repo/Tools~/unity/suspend_verdict.py" run-device-tests "$xml" && [ "$gate" = 0 ]; then
   gate=4
 fi
 set -e
