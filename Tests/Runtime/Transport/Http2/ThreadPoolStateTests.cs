@@ -25,6 +25,19 @@ namespace TurboHTTP.Tests.Transport.Http2
                 m_tailIndex = tail;
             }
         }
+
+        // One segment of the queue all workers share.
+        private sealed class Segment
+        {
+            private readonly object[] nodes;
+            private readonly Segment Next;
+
+            internal Segment(Segment next, params object[] items)
+            {
+                Next = next;
+                nodes = items;
+            }
+        }
 #pragma warning restore IDE0052
 
         private static readonly Action NoChange = () => { };
@@ -106,9 +119,34 @@ namespace TurboHTTP.Tests.Transport.Http2
         }
 
         [Test]
+        public void GlobalQueue_CountsTheItemsOfEverySegment()
+        {
+            var last = new Segment(null, "c", null);
+
+            Assert.AreEqual(
+                "global queue items=2 (String; String), thread requests=3",
+                ThreadPoolState.DescribeSegments(new Segment(last, null, "b"), 3));
+            Assert.AreEqual(
+                "global queue items=0, thread requests=0",
+                ThreadPoolState.DescribeSegments(new Segment(null, null, null), 0));
+        }
+
+        [Test]
+        public void GlobalQueue_NamesTheFirstEightItemsOnly()
+        {
+            string text = ThreadPoolState.DescribeSegments(
+                new Segment(null, 1, 2, 3, 4, 5, 6, 7, 8, "ninth"), null);
+
+            StringAssert.StartsWith("global queue items=9 (Int32; ", text);
+            StringAssert.DoesNotContain("String", text);
+            StringAssert.EndsWith("; ...), thread requests=unknown", text);
+        }
+
+        [Test]
         public void Describe_NeverThrowsAndNamesTheWorkers()
         {
             StringAssert.StartsWith("thread pool: busy workers=", ThreadPoolState.Describe());
+            StringAssert.Contains("; global queue", ThreadPoolState.Describe());
         }
     }
 }
