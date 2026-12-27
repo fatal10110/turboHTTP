@@ -11,7 +11,7 @@ namespace TurboHTTP.Transport.Internal
     /// <para>
     /// Host names are case-insensitive (RFC 9110 Section 4.2.3), so they are kept in ASCII lower case and compared
     /// ordinally. The host of a <see cref="Uri"/> is lower case already: it is only scanned, not copied. A scoped
-    /// IPv6 literal stays as given, since its zone id is an interface name.
+    /// IPv6 literal stays as given: its zone id is an interface number, not part of a name.
     /// </para>
     /// </summary>
     internal readonly struct RouteKey : IEquatable<RouteKey>
