@@ -100,9 +100,11 @@ namespace TurboHTTP.Transport.Tls
     /// <remarks>
     /// <para>Every platform verifies through the OS verifier, run by
     /// <see cref="PlatformVerifierRunner"/> with the platform trust store and policy, revocation off
-    /// (decision A: no OCSP/CRL; the provider does not request staples either) and no network
-    /// fetch: certificate evaluation runs synchronously on the handshake thread and the handshake
-    /// deadline cannot interrupt it (#142). Windows Editor and players use crypt32
+    /// (decision A: no OCSP/CRL; the provider does not request staples either) and no AIA fetch (what
+    /// else a platform may download: <see cref="PlatformCertificateVerifier"/>). A handshake
+    /// evaluates the certificate on a verifier thread (<see cref="PlatformVerifierThread"/>, #923): its deadline (#142) and a cancel end the handshake
+    /// at once, while the evaluation goes on until it returns and its verdict is discarded. Windows
+    /// Editor and players use crypt32
     /// (<see cref="WindowsCertificateVerifier"/>), macOS Editor and players Security.framework
     /// SecTrust (<see cref="MacSecTrustVerifier"/>), iOS SecTrust through the native bridge
     /// (<see cref="AppleTrustVerifier"/>), all installed here; Android
@@ -124,8 +126,8 @@ namespace TurboHTTP.Transport.Tls
         internal const int MaxChainLength = 10;
 
         /// <summary>
-        /// Upper bound for any URL retrieval a chain engine is configured with (revocation is off;
-        /// the platform verifiers also disable network fetch). Well under
+        /// Upper bound for any URL retrieval a chain engine is configured with (revocation and AIA
+        /// fetches are off in the platform verifiers). Well under
         /// <c>TurboTlsClient.DefaultHandshakeTimeoutMillis</c> (30 s).
         /// </summary>
         internal static readonly TimeSpan UrlRetrievalTimeout = TimeSpan.FromSeconds(5);
@@ -275,6 +277,25 @@ namespace TurboHTTP.Transport.Tls
             {
                 throw new InvalidOperationException(
                     "another platform certificate verifier is installed; the requested verifier cannot verify server certificates");
+            }
+        }
+
+        /// <summary>
+        /// True when <see cref="Verify(IReadOnlyList{byte[]}, string, DateTime)"/> would call the
+        /// installed platform verifier: a handshake then runs its input on a verifier thread (#923).
+        /// False when it rejects or uses the test anchors on the calling thread.
+        /// </summary>
+        internal static bool UsesPlatformVerifier
+        {
+            get
+            {
+                if (Volatile.Read(ref s_platformVerifier) == null)
+                    return false;
+#if UNITY_INCLUDE_TESTS || TURBOHTTP_DEV_HARNESS
+                return PlatformVerifierTrustsTestAnchors || SnapshotTestTrustAnchors().Length == 0;
+#else
+                return true;
+#endif
             }
         }
 

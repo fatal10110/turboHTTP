@@ -2,6 +2,7 @@
 using System;
 using System.Collections.Generic;
 using System.Threading;
+using System.Threading.Tasks;
 
 namespace TurboHTTP.Transport.Tls
 {
@@ -13,15 +14,20 @@ namespace TurboHTTP.Transport.Tls
     /// <remarks>
     /// <para>Contract for implementations:</para>
     /// <list type="bullet">
-    /// <item>It runs on a dedicated worker thread created for this one call, which exits right
-    /// after it returns (a JNI bridge may attach and detach it).</item>
+    /// <item>It runs on a dedicated worker thread created for this one verification, never on a pool
+    /// or Unity thread, so a JNI bridge may attach and detach it. The thread may run managed TLS
+    /// code before and after the call (<see cref="PlatformVerifierThread"/>), none of which uses JNI,
+    /// and may hold the lock of that one handshake's engine.</item>
     /// <item><paramref name="chainDer"/> is a private copy of the chain the server sent, leaf
     /// first. <paramref name="host"/> is the target host in platform form (A-label, bare IP
     /// address without brackets).</item>
     /// <item>It returns <see cref="CertificateVerificationStatus.Trusted"/> only with the path the
     /// platform built (DER, leaf first, anchor last). <see cref="CertificateVerificationResult.Detail"/>
     /// never carries certificate contents or platform error text that could.</item>
-    /// <item>It never fetches from the network. It may throw: any exception is a rejection.</item>
+    /// <item>It never fetches revocation data or anything the server's certificates point to (AIA).
+    /// The one download a platform may do is a root of the OS vendor's own root program (#938,
+    /// Windows); a call that outlasts <see cref="PlatformVerifierLimits.Timeout"/> is a rejection.</item>
+    /// <item>It may throw: any exception is a rejection.</item>
     /// <item>Fail-closed convention (#278): its result starts as a rejection (<c>default</c> is
     /// <see cref="CertificateVerificationStatus.NotVerified"/>), and any native result code it maps
     /// uses 0 for "not set or error", never for success.</item>
@@ -46,7 +52,7 @@ namespace TurboHTTP.Transport.Tls
 
         /// <summary>
         /// Production bounds: 10 s per call (under <c>TurboTlsClient.DefaultHandshakeTimeoutMillis</c>,
-        /// 30 s, which cannot interrupt a synchronous call, #142), 4 abandoned calls and
+        /// 30 s, which ends the handshake but not a native call in progress, #142), 4 abandoned calls and
         /// <see cref="DefaultMaxRunning"/> running calls.
         /// </summary>
         internal static readonly PlatformVerifierLimits Default =
@@ -74,7 +80,8 @@ namespace TurboHTTP.Transport.Tls
 
         /// <summary>
         /// Longest a native call may run before the chain is rejected, and longest a verification
-        /// waits for a free thread slot (<see cref="MaxRunning"/>).
+        /// waits for a free thread slot (<see cref="MaxRunning"/>). For a handshake the first bound
+        /// covers the whole step on the verifier thread (<see cref="PlatformVerifierThread"/>).
         /// </summary>
         internal TimeSpan Timeout { get; }
 
@@ -98,12 +105,18 @@ namespace TurboHTTP.Transport.Tls
         internal void ReleaseAbandoned() => Interlocked.Decrement(ref _abandoned);
 
         /// <summary>
-        /// Takes a running slot, waiting up to <see cref="Timeout"/> for one to free. The caller
-        /// already blocks synchronously (the handshake thread inside BouncyCastle, #142).
+        /// Takes a running slot, blocking up to <see cref="Timeout"/> for one to free. Only for
+        /// synchronous callers; a handshake uses <see cref="TryEnterRunningAsync"/> (#923).
         /// </summary>
         internal bool TryEnterRunning() => _running.Wait(Timeout);
 
-        /// <summary>Returns a slot taken by <see cref="TryEnterRunning"/>; exactly once per slot.</summary>
+        /// <summary><see cref="TryEnterRunning"/> without blocking a thread during the wait.</summary>
+        internal Task<bool> TryEnterRunningAsync() => _running.WaitAsync(Timeout);
+
+        /// <summary>
+        /// Returns a slot taken by <see cref="TryEnterRunning"/> or <see cref="TryEnterRunningAsync"/>;
+        /// exactly once per slot.
+        /// </summary>
         internal void ExitRunning() => _running.Release();
     }
 
@@ -113,14 +126,19 @@ namespace TurboHTTP.Transport.Tls
     /// or does not start at the server's leaf is a rejection, never <c>Trusted</c>.
     /// </summary>
     /// <remarks>
-    /// The handshake thread waits for the worker with <see cref="Thread.Join(TimeSpan)"/>; it is
-    /// already synchronous inside BouncyCastle's input processing (#142), so no async work is
-    /// blocked on. A worker that outlives the timeout is abandoned (its result is dropped) and
-    /// counted in <see cref="PlatformVerifierLimits.Abandoned"/> until it returns. Every worker,
-    /// abandoned or not, holds one of <see cref="PlatformVerifierLimits.MaxRunning"/> slots from
-    /// before its thread starts until the native call returns (#922), so the verifier thread count
-    /// is bounded by that limit; a verification that finds no free slot within the timeout is
-    /// rejected.
+    /// <para>Handshakes reach it on a verifier thread already (<see cref="PlatformVerifierThread"/>,
+    /// #923): the verifier runs inline there, and that class owns the slot, the timeout and the
+    /// abandoned count.</para>
+    /// <para>On any other thread the call is synchronous and blocks its caller, a pool worker
+    /// included, for up to twice <see cref="PlatformVerifierLimits.Timeout"/>: the wait for a free
+    /// slot, then <see cref="Thread.Join(TimeSpan)"/> on the worker it starts. The number of callers
+    /// blocked this way is not bounded, so no handshake may take this path. A worker that outlives the
+    /// timeout is abandoned (its result is dropped) and counted in
+    /// <see cref="PlatformVerifierLimits.Abandoned"/> until it returns.</para>
+    /// <para>Every worker, abandoned or not, holds one of
+    /// <see cref="PlatformVerifierLimits.MaxRunning"/> slots from before its thread starts until the
+    /// native call returns (#922), so the verifier thread count is bounded by that limit; a
+    /// verification that finds no free slot within the timeout is rejected.</para>
     /// </remarks>
     internal static class PlatformVerifierRunner
     {
@@ -129,6 +147,13 @@ namespace TurboHTTP.Transport.Tls
         /// the anchor the platform appends.
         /// </summary>
         internal const int MaxPathLength = ServerCertificateVerifier.MaxChainLength + 1;
+
+        internal const string ThreadName = "TurboHTTP certificate verifier";
+        internal const string UnresponsiveDetail = "platform verifier unresponsive";
+        internal const string BusyDetail = "platform verifier busy";
+        internal const string TimedOutDetail = "platform verifier timed out";
+        internal const string StartFailedDetail = "platform verifier could not start: ";
+        internal const string FailedDetail = "platform verifier failed: ";
 
         internal static CertificateVerificationResult Run(
             PlatformCertificateVerifier verifier, IReadOnlyList<byte[]> chainDer, string host,
@@ -142,8 +167,9 @@ namespace TurboHTTP.Transport.Tls
             if (string.IsNullOrEmpty(host))
                 return Fail(CertificateVerificationStatus.Invalid, "no target host for the platform verifier");
 
-            if (limits.Abandoned >= limits.MaxAbandoned)
-                return Fail(CertificateVerificationStatus.Invalid, "platform verifier unresponsive");
+            var step = PlatformVerifierThread.Current;
+            if (step == null && limits.Abandoned >= limits.MaxAbandoned)
+                return Fail(CertificateVerificationStatus.Invalid, UnresponsiveDetail);
 
             var copy = new byte[chainDer.Count][];
             for (int i = 0; i < copy.Length; i++)
@@ -154,10 +180,14 @@ namespace TurboHTTP.Transport.Tls
                 copy[i] = (byte[])der.Clone();
             }
 
+            // #923: this thread is the verifier thread; its step holds the slot and the timeout.
+            if (step != null)
+                return CheckResult(step.Verify(verifier, copy, host, verificationTimeUtc), chainDer[0]);
+
             // #922: the thread bound counts every call whose thread exists, not only timed-out ones,
             // so concurrent handshakes cannot start verifier threads without limit.
             if (!limits.TryEnterRunning())
-                return Fail(CertificateVerificationStatus.Invalid, "platform verifier busy");
+                return Fail(CertificateVerificationStatus.Invalid, BusyDetail);
 
             // From here the slot belongs to the worker (Execute's finally returns it) once Start
             // succeeds; until then this method returns it.
@@ -165,7 +195,7 @@ namespace TurboHTTP.Transport.Tls
             try
             {
                 var call = new Call(verifier, copy, host, verificationTimeUtc, limits);
-                var worker = new Thread(call.Execute) { IsBackground = true, Name = "TurboHTTP certificate verifier" };
+                var worker = new Thread(call.Execute) { IsBackground = true, Name = ThreadName };
                 try
                 {
                     worker.Start();
@@ -174,7 +204,7 @@ namespace TurboHTTP.Transport.Tls
                 catch (Exception ex) when (!(ex is OutOfMemoryException))
                 {
                     return Fail(CertificateVerificationStatus.Invalid,
-                        "platform verifier could not start: " + ex.GetType().Name);
+                        StartFailedDetail + ex.GetType().Name);
                 }
 
                 return Await(call, worker, chainDer[0], limits);
@@ -195,13 +225,13 @@ namespace TurboHTTP.Transport.Tls
             if (!worker.Join(limits.Timeout) && call.TryAbandon())
             {
                 limits.AddAbandoned();
-                return Fail(CertificateVerificationStatus.Invalid, "platform verifier timed out");
+                return Fail(CertificateVerificationStatus.Invalid, TimedOutDetail);
             }
 
             if (call.Error != null)
             {
                 return Fail(CertificateVerificationStatus.Invalid,
-                    "platform verifier failed: " + call.Error.GetType().Name);
+                    FailedDetail + call.Error.GetType().Name);
             }
 
             return CheckResult(call.Result, serverLeaf);
