@@ -453,7 +453,7 @@ namespace TurboHTTP.Transport.Http2
         private void ScanForStalledStreams() => ScanForStalledStreams(_timerClock());
 
         /// <summary>
-        /// Aborts every streamed body whose reader has not consumed buffered data for the stall timeout
+        /// Aborts every body still being received whose reader has not consumed buffered data for the stall timeout
         /// as of <paramref name="nowTick"/> (a <see cref="Http2MonotonicClock"/> timestamp; tests pass a
         /// future one instead of waiting).
         /// </summary>
@@ -478,6 +478,33 @@ namespace TurboHTTP.Transport.Http2
                         bodySource.Abort();
                     }
                 }
+            }
+
+            ReleaseStalledEndedBodies(nowTick, stallTimeoutMs);
+        }
+
+        /// <summary>
+        /// Bodies that already ended, completely or with a failure, are kept however long they stay unread, unless
+        /// they are what holds the connection window back while a stream is open: then the ones nobody read for the
+        /// stall timeout are dropped, the oldest first and only until credit is granted again. Without this, unread
+        /// responses the caller neither reads nor disposes would stop every later response on the connection for
+        /// good (#406).
+        /// </summary>
+        private void ReleaseStalledEndedBodies(long nowTick, long stallTimeoutMs)
+        {
+            if (OpenStreamCount == 0 || !_receiveWindow.IsCreditWithheld)
+                return;
+
+            foreach (int streamId in EndedBodies.SnapshotOldestFirst())
+            {
+                if (EndedBodies.TryLease(streamId, this, out var lease))
+                {
+                    using (lease)
+                        lease.Stream.Body.AbortEndedBodyIfStalled(nowTick, stallTimeoutMs);
+                }
+
+                if (!_receiveWindow.IsCreditWithheld)
+                    return;
             }
         }
 

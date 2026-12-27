@@ -156,6 +156,8 @@ namespace TurboHTTP.Tests.Transport.Http2
 
                 await initTask;
 
+                var raise = await serverCodec.ReadFrameAsync(16384, CancellationToken.None);
+                Assert.AreEqual(Http2FrameType.WindowUpdate, raise.Type, "the connection window is raised before the ACK (#406)");
                 var clientAck = await serverCodec.ReadFrameAsync(16384, CancellationToken.None);
                 Assert.AreEqual(Http2FrameType.Settings, clientAck.Type);
                 Assert.IsTrue(clientAck.HasFlag(Http2FrameFlags.Ack));

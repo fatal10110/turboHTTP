@@ -72,10 +72,13 @@ namespace TurboHTTP.Tests.Transport.Http2
         }
 
         [Test]
-        public void PerStreamBuffer_DefaultsToThePreferredSize()
+        public void PerStreamBuffer_DefaultsToTheStreamWindow_SmallerWindowUsesThePreferredSize()
         {
-            using var conn = Create(new Http2Options(), new StreamingOptions());
-            Assert.AreEqual(256 * 1024, conn.PerStreamReceiveBufferBytes);
+            using var defaults = Create(new Http2Options(), new StreamingOptions());
+            Assert.AreEqual(OneMiB, defaults.PerStreamReceiveBufferBytes);
+
+            using var small = Create(new Http2Options { InitialWindowSize = 65535 }, new StreamingOptions());
+            Assert.AreEqual(256 * 1024, small.PerStreamReceiveBufferBytes);
         }
 
         [Test]
