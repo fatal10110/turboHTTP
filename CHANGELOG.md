@@ -142,7 +142,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A WebSocket fragment over the message-size or fragment-count limit, or a continuation frame with RSV1, fails
   on its header, before the payload is read. The close codes are unchanged.
 - HTTP/1.1 writes each chunk of a streamed request body in one stream write and sends a ready first read with the
-  head (up to `SmallBufferedRequestThresholdBytes`). A chunk holds at most `DefaultStreamingSendBufferBytes`, also when that is not a power of two.
+  head (up to `SmallBufferedRequestThresholdBytes`). A chunk holds at most `DefaultStreamingSendBufferBytes` when that is assigned, also when it is not a power of two.
 - `DefaultStreamingReceiveBufferBytes` is now the exact bound of one HTTP/1.1 drain read and sizes no buffer.
 - An HTTP/2 response header or trailer block over the connection's hard limit fails its own request with a
   non-retryable `UHttpErrorType.LimitExceeded`; the connection's other requests still get `NetworkError`.
