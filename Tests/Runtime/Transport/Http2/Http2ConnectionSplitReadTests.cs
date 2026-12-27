@@ -12,7 +12,7 @@ namespace TurboHTTP.Tests.Transport.Http2
     /// </summary>
     [TestFixture(Http2FrameCodecSplitReadTests.Schedule.OneByte)]
     [TestFixture(Http2FrameCodecSplitReadTests.Schedule.Primes)]
-    public sealed class Http2ConnectionSplitReadTests : Http2ConnectionTests
+    public sealed partial class Http2ConnectionSplitReadTests : Http2ConnectionTests
     {
         private readonly Http2FrameCodecSplitReadTests.Schedule _schedule;
 
