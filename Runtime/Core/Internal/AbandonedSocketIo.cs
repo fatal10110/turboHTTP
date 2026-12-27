@@ -29,6 +29,14 @@ namespace TurboHTTP.Core.Internal
     /// work of racing a read that is about to end.
     /// </para>
     /// <para>
+    /// Only IL2CPP players have the defect, so only they have the gate (#531). Mono's close removes the job, and an
+    /// abandoned read that Mono never ends (#293) would hold back every new socket of the process for the
+    /// whole bound. On every other runtime <see cref="SettleTimeout"/> is zero, which means "no gate": nothing is
+    /// counted and <see cref="WaitForSettledAsync"/> returns at once. The code is compiled everywhere, so
+    /// tests on .NET and in the Editor run the IL2CPP behavior by passing <see cref="Il2CppSettleTimeout"/> or a
+    /// bound of their own.
+    /// </para>
+    /// <para>
     /// Every entry is bounded, by <see cref="SettleTimeout"/> in production: an operation that has not ended by then
     /// stops counting and the next socket is created anyway. <see cref="ExpiredCount"/> and
     /// <see cref="SettledCount"/> tell the two outcomes apart. The state is an O(1) counter; nothing
@@ -52,15 +60,27 @@ namespace TurboHTTP.Core.Internal
         private static TaskCompletionSource<bool> s_settled;
 
         /// <summary>
-        /// How long one abandoned operation may hold back the creation of new sockets. The operation
+        /// How long one abandoned operation may hold back the creation of new sockets on IL2CPP. The operation
         /// usually ends soon after its socket was shut down, but not always: IL2CPP has been seen to
-        /// end it only after this bound (#384), and Mono may never end it (#293). An entry that
+        /// end it only after this bound (#384). An entry that
         /// reaches the bound stops counting (<see cref="ExpiredCount"/>); the descriptor itself stays
-        /// held by the socket stream until the operation ended. Never changes (#1957): a test hands its own
+        /// held by the socket stream until the operation ended.
+        /// </summary>
+        internal static readonly TimeSpan Il2CppSettleTimeout = TimeSpan.FromSeconds(1);
+
+        /// <summary>
+        /// The production bound on this runtime: <see cref="Il2CppSettleTimeout"/> in an IL2CPP player, else zero,
+        /// which turns the gate off (#531). Never changes (#1957): a test hands its own
         /// bound to the entry (<see cref="Begin"/>, <see cref="Track"/>, <see cref="SettleTimeoutOf"/>) and
         /// to the wait (<see cref="WaitForSettledAsync"/>).
         /// </summary>
-        internal static readonly TimeSpan SettleTimeout = TimeSpan.FromSeconds(1);
+        internal static readonly TimeSpan SettleTimeout =
+            // The Editor always runs Mono, but defines ENABLE_IL2CPP when the Player Settings backend is IL2CPP.
+#if ENABLE_IL2CPP && !UNITY_EDITOR
+            Il2CppSettleTimeout;
+#else
+            TimeSpan.Zero;
+#endif
 
         /// <summary>
         /// The bound of an operation abandoned on <paramref name="resource"/>: the one it carries
@@ -95,14 +115,15 @@ namespace TurboHTTP.Core.Internal
         /// <summary>
         /// Records <paramref name="operation"/>, abandoned while pending, until it ends or
         /// <paramref name="settleTimeout"/> (null: <see cref="SettleTimeout"/>) expires. A completed operation
-        /// is not recorded.
+        /// is not recorded, and neither is any operation with a zero bound.
         /// </summary>
         internal static void Track(Task operation, TimeSpan? settleTimeout = null)
         {
-            if (operation == null || operation.IsCompleted)
+            var bound = settleTimeout ?? SettleTimeout;
+            if (operation == null || operation.IsCompleted || IsGateOff(bound))
                 return;
 
-            var entry = Begin(settleTimeout);
+            var entry = Begin(bound);
             _ = operation.ContinueWith(
                 s_endOnCompletion,
                 entry,
@@ -114,17 +135,18 @@ namespace TurboHTTP.Core.Internal
         /// <summary>
         /// Records one abandoned operation that has no <see cref="Task"/> (the HTTP/1.1 body read,
         /// #345). The owner calls <see cref="Entry.End"/> once the operation ended; the entry expires
-        /// on its own after <paramref name="settleTimeout"/> (null: <see cref="SettleTimeout"/>).
+        /// on its own after <paramref name="settleTimeout"/> (null: <see cref="SettleTimeout"/>). With a zero
+        /// bound nothing is recorded and the shared <see cref="Entry.Ended"/> is returned.
         /// </summary>
         internal static Entry Begin(TimeSpan? settleTimeout = null)
         {
+            var bound = settleTimeout ?? SettleTimeout;
+            if (IsGateOff(bound))
+                return Entry.Ended;
+
             var entry = new Entry();
             Interlocked.Increment(ref s_pending);
-
-            var bound = settleTimeout ?? SettleTimeout;
-            if (bound <= TimeSpan.Zero && bound != Timeout.InfiniteTimeSpan)
-                entry.Expire();
-            else if (bound != Timeout.InfiniteTimeSpan)
+            if (bound != Timeout.InfiniteTimeSpan)
                 entry.ArmExpiry(bound);
 
             return entry;
@@ -134,22 +156,24 @@ namespace TurboHTTP.Core.Internal
         /// Completes once no abandoned operation is pending, at most <paramref name="settleTimeout"/>
         /// (null: <see cref="SettleTimeout"/>) after the call, whatever the bounds of the pending entries.
         /// Called right before a socket is created. Allocation-free and
-        /// synchronous when nothing was abandoned.
+        /// synchronous when nothing was abandoned or the bound is zero.
         /// </summary>
         /// <exception cref="OperationCanceledException"><paramref name="ct"/> fired first.</exception>
         internal static Task WaitForSettledAsync(CancellationToken ct, TimeSpan? settleTimeout = null)
         {
-            if (Volatile.Read(ref s_pending) == 0)
+            var bound = settleTimeout ?? SettleTimeout;
+            if (IsGateOff(bound) || Volatile.Read(ref s_pending) == 0)
                 return Task.CompletedTask;
 
-            return WaitForSettledSlowAsync(settleTimeout ?? SettleTimeout, ct);
+            return WaitForSettledSlowAsync(bound, ct);
         }
+
+        // Zero (or negative, but not infinite): neither count nor wait.
+        private static bool IsGateOff(TimeSpan bound) =>
+            bound <= TimeSpan.Zero && bound != Timeout.InfiniteTimeSpan;
 
         private static async Task WaitForSettledSlowAsync(TimeSpan bound, CancellationToken ct)
         {
-            if (bound <= TimeSpan.Zero && bound != Timeout.InfiniteTimeSpan)
-                return;
-
             Task settled;
             lock (s_settledLock)
             {
