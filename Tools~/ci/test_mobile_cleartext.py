@@ -3,7 +3,7 @@
 
 The run turns the default of AllowCleartext off with a define in CleartextTrafficPolicy. These tests prove from the
 compile-time condition that the define changes no release build and never allows cleartext, that only its own shadow
-variant sets it, and that socket_tests.py selects a new test that opens a socket. No DLLs and no dotnet.
+variant sets it, and that socket_tests.py selects a new test that opens a socket and the files its build needs. No DLLs and no dotnet.
 """
 import itertools
 import os
@@ -95,19 +95,26 @@ FIXTURE = """namespace N
 
 
 class SocketTestSelectionTest(unittest.TestCase):
-    def fixtures(self, **files):
+    def plan(self, **files):
+        """(the fixtures that run, the files compiled, the names left out) for temporary .cs files."""
         with tempfile.TemporaryDirectory() as tmp:
             for name, text in files.items():
                 with open(os.path.join(tmp, name + ".cs"), "w", encoding="utf-8") as f:
                     f.write(text)
             loaded = socket_tests.load([tmp])
-            clauses = socket_tests.test_filter(loaded, socket_tests.select(loaded))
-        return [c.replace("FullyQualifiedName~N.", "") for c in clauses.split("|") if c]
+            run, compiled, skipped = socket_tests.plan(loaded)
+            ran = sorted(n[len("N."):] for n in socket_tests.fixtures(loaded, run))
+            names = sorted(os.path.basename(p)[:-len(".cs")] for p in compiled)
+        return ran, names, [s[len("N."):] for s in skipped]
+
+    def fixtures(self, **files):
+        return self.plan(**files)[0]
 
     def test_a_test_that_opens_a_socket_is_selected(self):
         for body in ("new TcpListener(a, 0);", "new Socket(a, b, c);", "new RawSocketTransport();",
                      'Get("http://127.0.0.1:" + port);', 'new Uri("ws://example.test/chat");'):
-            self.assertEqual(["Own"], self.fixtures(Own=FIXTURE % ("Own", body)), body)
+            self.assertEqual((["Own"], ["Own"], []), self.plan(Own=FIXTURE % ("Own", body),
+                                                              Other=FIXTURE % ("Other", "Assert.Pass();")), body)
 
     def test_a_test_that_uses_a_shared_server_is_selected(self):
         wrapper = SERVER.replace("LoopServer", "Wrapper").replace("TcpListener", "LoopServer")
@@ -121,15 +128,42 @@ class SocketTestSelectionTest(unittest.TestCase):
             Derived=FIXTURE % ("Derived : Base", ""),
             Reader=FIXTURE % ("Reader", "Check(Base.Cases);")))
 
+    def test_every_file_of_a_partial_fixture_runs(self):
+        ran, compiled, skipped = self.plan(
+            Socket=FIXTURE % ("Own", "new TcpListener(a, 0);"), Memory=FIXTURE % ("Own", "Assert.Pass();"),
+            Part="namespace N\n{\n    public partial class Own { void Help() { } }\n}\n")
+        self.assertEqual((["Own"], ["Memory", "Part", "Socket"], []), (ran, compiled, skipped))
+
+    def test_a_test_file_needed_for_a_helper_type_is_compiled_but_does_not_run(self):
+        helper = FIXTURE % ("Shared", "Assert.Pass();") + "namespace N\n{\n    class Jwt { }\n}\n"
+        ran, compiled, skipped = self.plan(Own=FIXTURE % ("Own", "new TcpListener(a, 0); new Jwt();"), Shared=helper)
+        self.assertEqual((["Own"], ["Own", "Shared"], ["Jwt", "Shared"]), (ran, compiled, skipped))
+
+    def test_helper_files_are_compiled_and_the_helper_parts_of_other_fixtures_are_not(self):
+        extensions = "namespace N\n{\n    static class Lines { static void ReadLine(this Stream s) { } }\n}\n"
+        part = "namespace N\n{\n    public partial class Other { void Help() { } }\n}\n"
+        self.assertEqual(["Extensions", "Own"], self.plan(
+            Own=FIXTURE % ("Own", "new TcpListener(a, 0); stream.ReadLine();"), Extensions=extensions,
+            Other=FIXTURE % ("Other", "Assert.Pass();"), OtherPart=part)[1])
+
+    def test_a_left_out_name_does_not_leave_out_a_longer_one(self):
+        skipped = self.plan(Own=FIXTURE % ("OwnSocket", "new TcpListener(a, 0); Own.Data();"),
+                            Short=FIXTURE % ("Own", "Assert.Pass();"))[2]
+        self.assertEqual(["Own."], skipped)
+
     def test_the_repository_selection_holds_the_transport_tests_and_not_the_in_memory_ones(self):
         files = socket_tests.load(socket_tests.ROOTS)
-        clauses = socket_tests.test_filter(files, socket_tests.select(files)).split("|")
-        prefix = "FullyQualifiedName~TurboHTTP.Tests."
+        run, compiled, skipped = socket_tests.plan(files)
+        ran = socket_tests.fixtures(files, run)
+        prefix = "TurboHTTP.Tests."
         for name in ("Transport.Http1.RawSocketTransportTests", "MobileCleartext.MobileCleartextDefaultTests",
                      "Samples.AttemptRetryInterceptorTests"):
-            self.assertIn(prefix + name, clauses)
+            self.assertIn(prefix + name, ran)
         # In memory, and the slowest third of the whole suite.
-        self.assertNotIn(prefix + "Transport.Http2.Http2ConnectionTests", clauses)
+        self.assertNotIn(prefix + "Transport.Http2.Http2ConnectionTests", ran)
+        self.assertNotIn("Http2ConnectionTests.cs", {os.path.basename(p) for p in compiled})
+        # A handful of clauses: a filter with hundreds of them is what #1981 removed.
+        self.assertLess(len(skipped), 50, skipped)
 
     def test_every_excluded_fixture_exists(self):
         files = socket_tests.load(socket_tests.ROOTS)

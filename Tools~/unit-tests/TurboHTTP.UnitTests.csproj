@@ -109,20 +109,42 @@
     <UnitHelper Include="$(RepoRoot)Tests/Runtime/Decoders/DecoderWarmupCancellationTests.cs" />
   </ItemGroup>
 
-  <!-- Selection: every Tests/Runtime file outside UnitExclude whose text mentions none of UnityEngine, UnityEditor, UnityTest. -->
+  <!--
+    Selection: every Tests/Runtime file outside UnitExclude whose text mentions none of UnityEngine, UnityEditor, UnityTest.
+    The MobileCleartext build keeps of these, and of Samples, only the files socket_tests.py listed (run.sh, #1981).
+  -->
   <Target Name="SelectUnityFreeTests" BeforeTargets="BeforeBuild">
+    <PropertyGroup>
+      <SocketTestList>$(RepoRoot).build/unit-mobile-cleartext/socket-tests.txt</SocketTestList>
+    </PropertyGroup>
+    <Error Condition="'$(MobileCleartext)' == 'true' And !Exists('$(SocketTestList)')" Text="$(SocketTestList) is missing: build with Tools~/unit-tests/run.sh --mobile-cleartext, which writes it." />
+    <ReadLinesFromFile File="$(SocketTestList)" Condition="'$(MobileCleartext)' == 'true'">
+      <Output TaskParameter="Lines" ItemName="SocketTestPath" />
+    </ReadLinesFromFile>
     <ItemGroup>
       <UnitCandidate Include="$(RepoRoot)Tests/Runtime/**/*.cs" Exclude="@(UnitExclude)" />
       <UnitEngineFile Include="@(UnitCandidate)" Condition="$([System.Text.RegularExpressions.Regex]::IsMatch($([System.IO.File]::ReadAllText('%(FullPath)')), 'UnityEngine|UnityEditor|UnityTest'))" />
       <UnitCandidate Remove="@(UnitEngineFile)" />
       <UnitEngineFile Remove="@(UnitHelper)" />
-      <Compile Include="@(UnitCandidate);@(UnitHelper)" Link="Tests/%(Filename)%(Extension)" />
-      <Compile Include="$(MSBuildThisFileDirectory)UnitHarnessStartup.cs" />
       <!-- Tests of Samples~ code (#76). They live here, not in Tests/: Unity ignores Samples~ until a customer
            imports it, so a test assembly in the package cannot reference a sample. -->
-      <Compile Include="$(MSBuildThisFileDirectory)Samples/**/*.cs" Link="Samples/%(Filename)%(Extension)" />
-      <!-- Proves that this build has the mobile default, so a run against the wrong DLLs cannot pass (#1917). -->
-      <Compile Include="$(MSBuildThisFileDirectory)MobileCleartext/**/*.cs" Condition="'$(MobileCleartext)' == 'true'" Link="MobileCleartext/%(Filename)%(Extension)" />
+      <UnitSample Include="$(MSBuildThisFileDirectory)Samples/**/*.cs" />
+      <!-- Proves that the MobileCleartext build has the mobile default, so a run against the wrong DLLs cannot pass (#1917). -->
+      <UnitMobileGuard Include="$(MSBuildThisFileDirectory)MobileCleartext/**/*.cs" Condition="'$(MobileCleartext)' == 'true'" />
+    </ItemGroup>
+    <ItemGroup Condition="'$(MobileCleartext)' == 'true'">
+      <SocketTestFile Include="@(SocketTestPath->'$(RepoRoot)%(Identity)')" />
+      <NotSocketFile Include="@(UnitCandidate);@(UnitHelper);@(UnitSample)" Exclude="@(SocketTestFile)" />
+      <UnitCandidate Remove="@(NotSocketFile)" />
+      <UnitHelper Remove="@(NotSocketFile)" />
+      <UnitSample Remove="@(NotSocketFile)" />
+    </ItemGroup>
+    <ItemGroup>
+      <Compile Include="@(UnitCandidate);@(UnitHelper)" Link="Tests/%(Filename)%(Extension)" />
+      <Compile Include="$(MSBuildThisFileDirectory)UnitHarnessStartup.cs" />
+      <Compile Include="@(UnitSample)" Link="Samples/%(Filename)%(Extension)" />
+      <!-- Include an item list here, never a wildcard: %(Filename) would then batch over every Compile item. -->
+      <Compile Include="@(UnitMobileGuard)" Link="MobileCleartext/%(Filename)%(Extension)" />
     </ItemGroup>
     <Message Importance="high" Text="unit: @(UnitCandidate->Count()) Tests/Runtime files selected, @(UnitEngineFile->Count()) skipped (they mention UnityEngine/UnityEditor/UnityTest), @(UnitExclude->Count()) excluded by name, @(UnitHelper->Count()) helpers included by name" />
   </Target>
