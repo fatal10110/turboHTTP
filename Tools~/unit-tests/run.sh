@@ -13,7 +13,7 @@
 #
 # --mobile-cleartext (#1917): iOS and Android players refuse http:// and ws:// unless the caller opts in. This run links
 # the editor-mobile-cleartext shadow variant, which has that default, so a test that forgets the opt-in fails here
-# instead of on a device. It takes the tests socket_tests.py selects, minus excluded-mobile-cleartext.txt.
+# instead of on a device. It compiles and runs the tests socket_tests.py selects, minus excluded-mobile-cleartext.txt.
 #
 # Two projects run. TurboHTTP.UnitTests.csproj: the selected tests, against the package as a test build compiles it
 # (UNITY_INCLUDE_TESTS). Shipped/TurboHTTP.ShippedBuildTests.csproj: the few tests that hold only for the package as
@@ -57,8 +57,15 @@ if [ "$mobile" = 1 ]; then
   shipped=0
   variant=editor-mobile-cleartext
   flavor=(-p:MobileCleartext=true)
-  sockets="$(python3 "Tools~/unit-tests/socket_tests.py")"
-  filter="($sockets)&$filter"
+  # The selection is made by the build: it compiles the files listed here (the csproj reads this path). A filter with
+  # a clause per socket fixture cost the adapter a minute before the first test (#1981). The names left out are the
+  # test files compiled only for a helper type in them.
+  mkdir -p .build/unit-mobile-cleartext
+  skipped="$(python3 "Tools~/unit-tests/socket_tests.py" --build .build/unit-mobile-cleartext/socket-tests.txt)"
+  while IFS= read -r line; do
+    line="${line%$'\r'}"  # python prints CRLF on Windows
+    if [ -n "$line" ]; then filter="$filter&FullyQualifiedName!~$line"; fi
+  done <<< "$skipped"
   while IFS= read -r line; do
     case "$line" in ''|'#'*) continue ;; esac
     filter="$filter&FullyQualifiedName!~$line"
