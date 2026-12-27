@@ -630,3 +630,158 @@ Not run:
 - **ARMv7 player smoke (#1257):** `build-player.sh` has no ARMv7 target.
 - **Allocation per pending SAEA read (#1812)** and **the FileDownloader disk-sync trace (#1628).**
 - **iOS and macOS:** no Mac on this host.
+
+## 2026-12-27: Editor, Windows, Linux, Android emulators and phone (main ce2a1433)
+
+Everything ran from ce2a1433 except one phone suite and the last suspend run (1922f40c), one Unity process at a time.
+Besides the suites, this run covers the open issues that waited for a player or a device; their checks were throwaway
+tests that are not in the repository.
+
+| Run | Total | Passed | Failed | Skipped | Skip gate |
+| --- | --- | --- | --- | --- | --- |
+| EditMode | 162 | 162 | 0 | 0 | pass |
+| PlayMode | 10870 | 10848 | 1 | 21 | pass |
+| ExternalNetwork (Editor) | 55 | 42 | 0 | 13 | filtered |
+| UniTask adapters (Editor) | 15 | 15 | 0 | 0 | filtered |
+| Win64 Mono test player | 10816 | 10793 | 0 | 23 | pass |
+| Win64 IL2CPP test player (High) | 10816 | 10792 | 1 | 23 | pass |
+| Linux Mono test player (WSL2), run 1 | 10816 | 10778 | 5 | 33 | no baseline |
+| Linux Mono, run 2 | 10816 | 10778 | 5 | 33 | no baseline |
+| Linux Mono, run 3 | 10816 | 10782 | 1 | 33 | no baseline |
+| Linux IL2CPP test player (WSL2, High) | 10816 | 10780 | 3 | 33 | no baseline |
+| Emulator API 23 | 10851 | 10823 | 3 | 25 | pass (20 of 20) |
+| Emulator API 26, third attempt | 10851 | 10823 | 3 | 25 | pass (20 of 20) |
+| Emulator API 29 | 10851 | 10824 | 2 | 25 | pass (20 of 20) |
+| Emulator API 33 | 10851 | 10824 | 2 | 25 | pass (20 of 20) |
+| Emulator API 36 | 10851 | 10823 | 3 | 25 | pass (20 of 20) |
+| Phone arm64, High | 10851 | 10817 | 9 | 25 | pass (20 of 20) |
+| Phone arm64, High, **main 1922f40c** | 10873 | 10840 | 8 | 25 | pass (20 of 20) |
+| Phone arm64, Low | 10851 | 10820 | 6 | 25 | pass (20 of 20) |
+| Phone ExternalNetwork, ARMv7 Low | 55 | 41 | 0 | 14 | filtered |
+| Phone suspend cycles, arm64, run 1 | 2 | 2 | 0 | 0 | filtered |
+| Phone suspend cycles, arm64, run 2 | 2 | 1 | 1 | 0 | filtered |
+| Phone suspend cycles, real sockets only, PING every 3 s | 1 | 1 | 0 | 0 | filtered |
+| Phone HTTP/2 tests, arm64, 3 runs | 2307 | 2306, 2305, 2306 | 0, 1, 0 | 1 | filtered |
+
+**The phone suite of 1922f40c is the only device suite without a stall flag:** #1997 gives a frame back between the
+split-read tests. It still fails, by #1719. The emulator suites and the two phone suites of ce2a1433 are flagged
+`STALL SUSPECTED (main thread blocked)` and do not count toward certification: the emulators in one test that #2000
+slows down (below), the phone in the `Http2ConnectionSplitReadTests` fixtures, as on 2026-12-26.
+
+Failures, by issue:
+
+| Issue | Tests | Where |
+| --- | --- | --- |
+| #1719 | `+1 ByteArrayPool arrays outstanding` in HTTP/2 connection tests, different tests each run | Linux, phone; no emulator, Editor or Windows run |
+| #2000 (new) | `MaxHeaderListSize_IntMax_HeaderBlockAboveCeiling_IsEnhanceYourCalm`, `OneByte` and `Primes` | every emulator level |
+| #1988 (new) | `GrownBlock_KeepsItsBytes_AndReturnsEveryBufferOnce` | Editor, API 26, API 36 |
+| #1324 | interceptor dispose order | Win64 IL2CPP |
+| none | `LostArray_FailureNamesItsRentSiteAndSaysItStaysOut`: 1 of 3 runs, cause not known | API 23 |
+
+**#2000: the read-loop trace of #1949 is expensive on the emulators.** It runs before and after every stream read.
+With single-byte reads the large streaming download takes 68 s on API 23, against 1.1 s on 2026-12-26 and 0.96 s today
+with the two calls removed. With them removed the two failing tests pass too. Builds without `UNITY_INCLUDE_TESTS` do
+not contain the trace.
+
+**API 26 needed three attempts.** Its System UI crashes with a `NullPointerException` in
+`NavigationBarFragment.onKeyguardOccludedChanged` when the player starts, and its dialog held the foreground in the
+first two attempts. In the third the tests started with the dialog on screen. Android's `hide_error_dialogs`
+setting did not remove the dialog.
+
+### Player smoke
+
+All PASS (h2 rows: download / upload / 100 streams / cancel, in ms):
+
+| Player | PASS / SKIP | h2 rows |
+| --- | --- | --- |
+| win64-mono | 7 / 12 | - |
+| win64-mono, `--stripping High --network` | 8 / 11 | - |
+| win64-il2cpp | 7 / 12 | - |
+| win64-il2cpp, `--bouncycastle --network` | 13 / 6 | 320 / 243 / 74 / 366 |
+| API 33 emulator, `--bouncycastle --network --suspend` | 15 / 4 | 700 / 500 / 300 / 835 |
+| API 33 emulator, `--background` | 8 / 11 | - |
+| phone arm64, High, `--network` | 9 / 10 | - |
+| phone arm64, High, `--bouncycastle --network` | 14 / 5 | 1308 / 670 / 235 / 1418 |
+| phone ARMv7, `--network` | 9 / 10 | - |
+| phone ARMv7, `--bouncycastle --network` | 14 / 5 | 866 / 673 / 234 / 977 |
+| phone arm64, `--background --network`, Unity 2022.3, 6.3 and 6.7 | 9 / 10 each | - |
+
+The two Unity 6 APKs passed on their second launch. The first named `UnityPlayerActivity`, but Unity 6 projects use
+`UnityPlayerGameActivity` by default. `build-player.sh` now asks the device for the launcher activity, and finds the
+assemblies of 6.7 in the linker's folder per CPU architecture.
+
+`ws-suspend-resume` on API 33: `background=11.5s max-ping-gap=12.0s`, one ping in flight at the pause,
+`resume-signal=yes`.
+
+### Issues that waited for a player or a device
+
+| Issue | Checked on | Result |
+| --- | --- | --- |
+| #103 | API 33, phone arm64 and ARMv7 | CONNECT proxy: HTTP/1.1 in the tunnel by default, h2 with the option on |
+| #266, #989 | API 33, phone arm64 | Pause of 3 s: the request finishes. Pause over the 5 s budget: GETs are queued, a one-shot POST is cancelled and not queued. On the phone the WorkManager job ran and is gone after the replay or the dispose. iOS not run |
+| #531 | all | Next connect after a cancelled read: 0.5 to 3.9 ms |
+| #554, #1950 | phone arm64 and ARMv7 | Clock and rate limiter tests pass. `Stopwatch` equals `uptimeMillis`: it stops while the phone sleeps, so a pause gets longer, never shorter |
+| #580 | all IL2CPP players | windows-1252 comes from the package's own table; other legacy code pages are missing and `TryGetCharsetEncoding` returns false |
+| #717 | API 33, link really cut | Probe on (default): the request on the dead connection ends after 10.6 s with a 200 over a new one. Probe off: GET 20.6 s, POST fails after 19.9 s |
+| #825, #1621 | Linux, API 33, phone | `[fe80::...%25<number>]` works for HTTP and WebSocket. **An interface name as the zone fails** with `Invalid arguments` |
+| #905 | all | `Cancel()` during a BouncyCastle handshake returns within 1.8 ms |
+| #952 | all | Startup sweep of 300 files: at most 0.4 ms on the main thread, 9 to 94 ms on the pool |
+| #1128 | all | `SendAsync` of 1 MiB blocks the caller 41 to 54 ms compressed, 1 to 6 ms uncompressed (medians) |
+| #1497 | Windows, Linux, API 33, phone | Android and Linux: paths up to 262 characters work. **Windows Mono and IL2CPP: 255 to 259 characters fail** with `DirectoryNotFoundException`, because the `.part` path passes 260 |
+| #1628 | Linux, API 33 (strace), phone | `fsync` before each rename with the flush on, none with it off. Restart over a leftover `.part` works |
+| #1812 | all | Managed bytes per pending SAEA read, without / with a cancellable token: Mono 243 / 963, IL2CPP 64-bit 212 to 218 / 932, 32-bit 109 / 477 |
+| #865, #1016 | phone arm64, Unity 2022.3, 6000.3.26f1, 6000.7.0f1 | A build with `TURBOHTTP_BACKGROUND_NETWORKING` contains the worker class, WorkManager and its manifest entries, and the smoke passes |
+| #861 | arm64 release build | The APK is 179,919 bytes (1.5%) smaller, `libil2cpp.so` 3.5% |
+
+### Suspend cycles on the phone
+
+The two full runs froze the process in 9 of 9 cycles, the third in 4 of 4.
+
+- **Real sockets:** the first GET after each resume is a 200 in 315 to 369 ms, and the wss echo works 12 of 12
+  times (three runs).
+- **Keep-alive:** the connection stayed open through all 10 freezes. One freeze of run 1 and none of run 2 started
+  with a Ping outstanding, so run 2 fails the test's precondition (#2002, new).
+- **#1314 is explained: the server closes the connection, because the test sends a PING every second.** The held
+  download failed in 4 of 4 cycles of run 1 and 3 of 4 of run 2. In run 2 the app's sockets were recorded. In the
+  first cycle the server's FIN arrived 24 s after the download was opened, about 19 s before the freeze. In the
+  second, 53 bytes and the FIN arrived after 24 s. That is the size of an encrypted `GOAWAY` with `too_many_pings`. A
+  script without TurboHTTP that pauses the same download gets exactly that `GOAWAY` after 23 PINGs, at an interval of
+  1, 2, 5 and 10 s. At the default of 30 s it does not: the server resets the paused stream after 240 s, with and
+  without PINGs. The test now sends one every 3 s: in a third run the held download survived 4 of 4 freezes.
+
+### Unity 6.7 on Linux and Windows (#1968, #1969, #1973)
+
+Unity 6000.7.0f1, x64. Linux is Ubuntu 24.04.5 under WSL2, kernel 6.18.58.1-microsoft-standard-WSL2.
+
+| Run | Total | Passed | Failed | Skipped |
+| --- | --- | --- | --- | --- |
+| Linux Mono | 10816 | 10764 | 19 | 33 |
+| Linux IL2CPP (High) | 10816 | 10762 | 21 | 33 |
+| Linux CoreCLR, filtered | 2397 | 2373 | 7 | 17 |
+| Windows CoreCLR, filtered | 2397 | 2371 | 9 | 17 |
+
+- The failures are #1719 (3, Mono only) and 26 tests that fail for reasons in the tests (#1996, new).
+- On both CoreCLR players `SslStream` reports ALPN and HTTP/2 runs over it, with TLS 1.3. Expired, untrusted and
+  wrong-host certificates are refused.
+- `TlsNegativeSuiteTests` on CoreCLR: Linux 36 of 36, Windows 34 of 36 (the two TLS 1.1 cases, a limit of the tests,
+  #1996). `SslStreamProviderTests`: 9 of 9 on both.
+
+### #1719
+
+- 57 failures in all: 32 on Linux and 25 on the phone. This counts the runs of the table, three Linux Mono full runs
+  (2, 4 and 8 failures) and three Linux HTTP/2 runs (0, 0, 1) with a longer failure message, two phone HTTP/2 runs
+  with it (0, 1), and Unity 6.7 Mono (3).
+- In the 16 failures with the longer message, nothing was queued in the thread pool: 0 items in the global queue and
+  the worker queues, 3 to 20 of 200 workers busy. An `await` is not resumed after the task or wait behind it has ended
+  by cancellation: 12 times in the read loop, once each in the maintenance and the keep-alive loop, twice in the last
+  release step. The cause is not known.
+- In one failure of 1922f40c a `Cancel()` call did not return within 10 s: the read loop had cancelled the connection
+  itself, and the token's remaining callbacks never ran.
+- Ruled out: that throwing an exception hangs (about 5.6 million throws, at most 83 ms each).
+
+### Not run
+
+- **iOS and macOS:** no Mac on this host.
+- **A real switch from Wi-Fi to mobile data (#1284):** the phone has no mobile service.
+- **A phone with a 32-bit system, Linux on real hardware, Linux Dedicated Server and Arm64.**
+- **UniTask on a player and the samples:** last run on 2026-12-26 and 2026-12-25.
