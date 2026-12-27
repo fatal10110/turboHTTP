@@ -11,6 +11,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Breaking:** the types in `TurboHTTP.Unity.Mobile.Android` (`AndroidCleartextTrafficPolicy`, `AndroidBackgroundWorkBridge`, `AndroidBackgroundWorkConfig`) exist only in Android builds and the Editor, and `TurboHTTP.Unity.Mobile.iOS.IosBackgroundTaskBridge` only in iOS builds and the Editor. Code shared with other platforms needs `#if UNITY_ANDROID || UNITY_EDITOR` or `#if UNITY_IOS || UNITY_EDITOR` around each use, the `using` line included. See `Documentation~/MigrationGuide.md`, "Upgrading TurboHTTP".
 
 ### Changed
+- HTTP/2 downloads wait for fewer round trips: the default stream receive window (`Http2Options.InitialWindowSize`) is 1 MiB
+  instead of 65535 bytes, and the connection window is raised right after the handshake. A slow or unread
+  response can hold up to 1 MiB, and all unread responses of one connection up to 8 MiB plus 1 MiB with the
+  default limits; set a smaller window to use less memory per response. In a CoreCLR loopback benchmark (not
+  Unity, not a device) a 1 MiB download took 1.2 to 1.35 times as long as over HTTP/1.1 with TLS, 2.2 to 2.5
+  times before.
+- HTTP/1.1 uploads write up to 256 KiB at a time instead of 32 KiB unless
+  `StreamingOptions.DefaultStreamingSendBufferBytes` is assigned; `SslStream` connections and HTTP/2 keep
+  32 KiB. A streamed upload rents a send buffer of at most 256 KiB. Assign the option to lower it. The effect
+  on upload speed in Unity has not been measured.
 - `HttpHeaders`: a plain `new HttpHeaders()` (also `UHttpClientOptions.DefaultHeaders`,
   `WebSocketConnectionOptions.CustomHeaders` and `Clone()`) throws `ArgumentException` from `Set`, `Add` and
   the indexer for a name that is not an RFC 9110 token or a value with CR, LF or NUL. `GetValues` and `Names`
@@ -286,6 +296,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `System.Threading.Tasks.Parallel` there.
 
 ### Fixed
+- Unread HTTP/2 responses that had been received in full or reset by the server no longer block the other
+  responses of their connection for good.
 - `PooledBuffer<T>.Memory` throws `ObjectDisposedException` after `Dispose` in release builds.
 - The Editor preferences no longer overwrite the `MonitorInterceptor` settings on every Play Mode change. Each
   is written after a domain reload and when that preference changes, so a value set by application code (for

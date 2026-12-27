@@ -77,6 +77,12 @@ in `tooling.md`.
   reflection needs `[Preserve]` in its runtime assembly (a `link.xml` under `Tests/` is not read).
   Gate a test on a platform with `TestRequirements.IgnoreEnvironment` (`[env]` prefix), never by
   letting it fail.
+- The Unity Test Framework does not yield between synchronous `[Test]`s, so a fixture with many of them holds
+  a player's main thread, and a device run flags a long enough stretch as
+  `STALL SUSPECTED (main thread blocked)`. The split-read
+  HTTP/2 fixtures give one frame back after every test (#1724): a `[UnityTearDown, Preserve]` coroutine with
+  `yield return null`, in its own partial file (`Http2ConnectionSplitReadTests.Frames.cs`) because a file that
+  names the engine drops out of the `unit` job. `[Preserve]` because stripping could remove it without any error.
 - Three kinds of test data do not survive an IL2CPP build, so the test fails only there, or passes
   without testing its case (#1514, #1906):
   - a NUL at the end of an attribute string is dropped: move the string out of the attribute, into a
@@ -164,7 +170,9 @@ The required check `ci` needs the `unit` job, which runs the engine-free part of
   runs every other test and the shipped-build project. `rest` is the complement of `http2`, so a new test always
   runs in one of them. `unit (mobile-cleartext)` repeats the socket tests (next item).
 - **Mobile cleartext default (#1917):** `unit (mobile-cleartext)` runs `run.sh --mobile-cleartext`: only the tests that use
-  a socket or a `ws://` URL (`socket_tests.py` selects them from the file text; `--files` lists them), against the
+  a socket or a `ws://` URL, selected at compile time (#1981): `socket_tests.py` picks the files from their text
+  (`--files` lists them) and writes the list the csproj compiles (`--build`: those files and the helpers they
+  need; a test file compiled only for a helper type is left out by name). They run against the
   `editor-mobile-cleartext` shadow variant, where `AllowCleartext` defaults to false as on iOS and Android. A failure
   "Cleartext http:// request is not permitted" means the test needs the opt-in ("Writing tests"); do not exclude it.
   `excluded-mobile-cleartext.txt` holds only the policy's own tests. The variant's define,

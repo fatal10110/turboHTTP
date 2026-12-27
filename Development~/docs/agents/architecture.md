@@ -82,6 +82,15 @@ recorded in the PR and in this table.
   Transport and WebSocket.Transport are only a secondary path; projects that exclude `TurboHTTP.Complete`
   call `RawSocketTransport.EnsureRegistered()`, `RawSocketWebSocketTransport.EnsureRegistered()` and
   `JsonModuleRegistration.EnsureRegistered()` themselves. Player-build and device checks: #100, #99.
+- `RawSocketTransport` is a facade over internal types (#182): the dispatch flow (deadline, first attempt,
+  repeats) is its partial file `RawSocketTransport.Dispatch.cs`. In `Transport/Internal/`, the stateless
+  `RequestPreflight` (checks before any connection), `Http2ReplayPolicy` (what may be sent again) and
+  `DispatchFailureMapper` (failures to `UHttpException`), and `Http2Dispatcher` (the HTTP/2 path);
+  `Http1/Http11Dispatcher` (HTTP/1.1 on a lease, stale retry, parsed response to the handler) and
+  `Proxy/ProxyDispatcher` (requests through a proxy). The three dispatchers hold only readonly fields, are
+  created once in the constructor and do not refer back to the transport; `_disposed` and the lifetime token
+  source stay in the transport. Some members remain as one-line forwarders on `RawSocketTransport` for tests
+  and the WebSocket transport.
 - `TcpConnectionPool`: per-host pooling of idle connections, DNS/connect timeouts. `ConnectionLease` is a
   class whose idempotent `Dispose` always releases the per-host permit.
 - Dialing: `ConnectionDialer` (`Transport/Connection/`) is the one dial path, used by the pool and by
@@ -121,16 +130,21 @@ recorded in the PR and in this table.
   - `Http2HeaderBlockAssembler`: a field block split over CONTINUATION frames; read loop only.
   - `Http2ResponseHeadValidator` over `ResponseHeadValidator` (shared with HTTP/1.1): stateless.
   - `Http2ReceiveWindow`: the connection receive window and buffered bytes; `Interlocked`, credit under its own gate.
+    A window target above 65535 is granted right after SETTINGS, before the read loop starts.
+  - `Http2EndedBodies`: weak references to streamed responses that ended before they were read, which left the
+    active streams but still hold buffered bytes, so the stall scan can drop them when they hold the connection
+    window back (#406); guarded by its own lock, with nothing locked inside it.
   - `Http2AdmissionQueue`: slots under the peer's stream limit; guarded by the connection's `_streamCreateLock`.
   - `Http2LivenessProbe`: the PING in flight and its verdict; `Interlocked`/`Volatile`.
 - Warm HTTP/2 path (#1956): a request that joins an open, direct connection whose SETTINGS the peer
   acknowledged waits for its response in two transport async frames: `RawSocketTransport.DispatchAsync`, which
   owns the `RequestDeadline`, and `Http2Connection.AwaitResponseAsync`, which ends the stream's dispatch lifetime
-  and the body hold. In between, `StartFirstAttempt` returns the connection's own task, and
-  `Http2Connection.DispatchAsync` (not `async`) sends in `SendRequestAsync`, a `ValueTask` that allocates nothing
-  when it does not wait. Dials, proxies and repeats have their own methods (`DispatchAttemptAsync`,
-  `DispatchViaProxyAsync`, `RepeatAttemptsAsync`). Keep it so: a layer that only forwards returns the inner task,
-  and a `catch` or `finally` still covers the whole asynchronous operation. `WarmRequestAllocationTests` (.NET 8
+  and the body hold. In between, `StartFirstAttempt` returns the connection's own task (from
+  `Http2Dispatcher.StartOnH2Connection`), and `Http2Connection.DispatchAsync` (not `async`) sends in
+  `SendRequestAsync`, a `ValueTask` that allocates nothing when it does not wait. Dials, proxies and repeats have
+  their own methods (`DispatchAttemptAsync`, `ProxyDispatcher.DispatchViaProxyAsync`, `RepeatAttemptsAsync`).
+  Keep it so: a layer that only forwards returns the inner task, and a `catch` or `finally` still covers the
+  whole asynchronous operation. `WarmRequestAllocationTests` (.NET 8
   harness only, it does not run in Unity) holds the bytes of a warm request, HTTP/1.1 included.
 - Proxies: CONNECT tunnels keyed origin × proxy, the proxy host carrying a credential discriminator:
   pool key `tunnel|[cred@]proxyHost:proxyPort:|targetHost:targetPort:s`, HTTP/2 manager key
