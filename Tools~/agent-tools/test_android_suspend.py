@@ -13,6 +13,7 @@ FAKE_NO_READY=1 a test that never asks.
 import os
 import pathlib
 import re
+import shutil
 import signal
 import subprocess
 import time
@@ -240,6 +241,32 @@ class SuspendCycleTests(unittest.TestCase):
 
     def test_termination_while_stopped_resumes_the_player(self):
         self.interrupt(signal.SIGTERM, 143)
+
+    # A signal to the process group that arrives while bash starts a command can reach the script and not the
+    # command. The script takes the trap when the command ends, so the wait in the background must be made of short
+    # ones (#1977). This sleep plays that command: the first one with the player stopped signals the script alone.
+
+    def signal_that_misses_the_sleep(self, signum, code):
+        self.write_exe(self.root / "bin" / "sleep", f"""#!/usr/bin/env bash
+if [ "$(cat "$FAKE_WSL.pstate" 2>/dev/null)" = T ] && [ ! -e "$FAKE_WSL.signalled" ]; then
+  : > "$FAKE_WSL.signalled"; kill -{signum.name[3:]} "$PPID"
+fi
+exec "{shutil.which("sleep")}" "$@"
+""")
+        proc, alive, _ = self.start_suspend(signum, FAKE_BG="120",
+                                            PATH=f"{self.root / 'bin'}{os.pathsep}{os.environ['PATH']}")
+        out = self.finish(proc, alive)
+        self.assertTrue(pathlib.Path(f"{self.state}.signalled").exists(), out)
+        self.assert_resumed(proc, out, code)
+
+    def test_ctrl_c_that_misses_the_sleep_resumes_the_player(self):
+        self.signal_that_misses_the_sleep(signal.SIGINT, 130)
+
+    def test_hangup_that_misses_the_sleep_resumes_the_player(self):
+        self.signal_that_misses_the_sleep(signal.SIGHUP, 129)
+
+    def test_termination_that_misses_the_sleep_resumes_the_player(self):
+        self.signal_that_misses_the_sleep(signal.SIGTERM, 143)
 
     # bash 5.2 skips the EXIT trap, or cannot parse the signal's trap, when the signal is pending or arrives while it
     # expands a command substitution (#1889).

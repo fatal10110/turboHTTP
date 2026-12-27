@@ -141,6 +141,35 @@ XML
 """
 
 
+def session_pids(sid):
+    pids = []
+    for pid in subprocess.run(["ps", "-A", "-o", "pid="], capture_output=True, text=True).stdout.split():
+        try:
+            if os.getsid(int(pid)) == sid:
+                pids.append(int(pid))
+        except OSError:
+            pass
+    return pids
+
+
+def hang_report(proc, what, adb_calls, linger, out=None):
+    """What a run that did not end looked like, taken before its processes are killed. Without out, the output is
+    read after the kill (#1977)."""
+    status = proc.poll()
+    pids = session_pids(proc.pid)
+    ps = ["ps", "-ww", "-o", "pid,ppid,pgid,stat,wchan,etime,args", "-p", ",".join(map(str, pids))]
+    processes = subprocess.run(ps, capture_output=True, text=True).stdout.rstrip() if pids else "none"
+    if out is None:
+        out = NoSerialDeviceLogTests.kill_session(proc, linger)
+    omitted = max(0, len(adb_calls) - 200)
+    return "\n".join([
+        what,
+        "the script is still running" if status is None else f"the script exited with {status}",
+        "processes left in its session:", processes,
+        f"adb calls ({omitted} earlier ones omitted):" if omitted else "adb calls:", *adb_calls[omitted:],
+        "output:", out])
+
+
 class NoSerialDeviceLogTests(dev.DeviceRunLivenessTests):
     def setUp(self):
         super().setUp()
@@ -177,20 +206,31 @@ class NoSerialDeviceLogTests(dev.DeviceRunLivenessTests):
         return proc, alive
 
     @staticmethod
-    def kill_session(proc):
+    def kill_session(proc, linger=10):
+        """Kills what is left of the run and returns the output not yet read."""
         # Only after a failure is anything left; the script's session holds it, whatever its process group.
-        for pid in subprocess.run(["ps", "-A", "-o", "pid="], capture_output=True, text=True).stdout.split():
+        for pid in session_pids(proc.pid):
             try:
-                if os.getsid(int(pid)) == proc.pid:
-                    os.kill(int(pid), signal.SIGKILL)
+                os.kill(pid, signal.SIGKILL)
             except OSError:
                 pass
-        proc.communicate()
+        try:
+            return proc.communicate(timeout=linger)[0] or ""
+        except subprocess.TimeoutExpired as held:
+            # A process that left the session holds the output open: keep what was read and stop waiting.
+            proc.stdout.close()
+            proc.wait()
+            return (held.output or b"").decode(errors="replace")
 
-    def finish(self, proc, alive):
-        out, _ = proc.communicate(timeout=60)
-        ready, _, _ = select.select([alive], [], [], 10)
-        self.assertTrue(ready and os.read(alive, 1) == b"", f"a process of the run is still alive\n{out}")
+    def finish(self, proc, alive, timeout=60, linger=10):
+        """The run's output once the script and every process it started are gone; a failure reports what is left."""
+        try:
+            out, _ = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            self.fail(hang_report(proc, f"the run did not end in {timeout} s", self.calls("adb"), linger))
+        ready, _, _ = select.select([alive], [], [], linger)
+        if not (ready and os.read(alive, 1) == b""):
+            self.fail(hang_report(proc, "a process of the run is still alive", self.calls("adb"), linger, out))
         return out
 
     def wait_until(self, proc, what, reached):
