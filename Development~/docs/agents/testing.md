@@ -312,8 +312,12 @@ A release candidate adds the certification matrix (item 8): the Win64 standalone
    `gap`; HOME; wait 1 s; `kill -STOP` the player as `run-as com.turbohttp.devicetests` (no root; the test player
    is debuggable, the smoke player is not); wait `bg`; `kill -CONT`; start the activity; wait for
    `TURBOHTTP_SUSPEND_RESUMED`. Both kills are resent until `/proc/<pid>/stat` shows the expected state (a WSL
-   interop error can drop a call). A cycle counts only when the state reads `T` after the STOP and again after
-   `bg`; the run exits 1 when a requested cycle did not count, or when no READY line was seen (the filter selected
+   interop error can drop a call). A READY line with `stop-on=ping` (`DeviceSuspendResumeTests`, #2002) makes the
+   device send the `kill -STOP` on the next `TURBOHTTP_SUSPEND_PING_IN_FLIGHT` log line, up to 8 s after the
+   resume timer was confirmed; without one the player is stopped anyway. A test that ends inconclusive because no
+   freeze longer than the pong timeout started with a Ping outstanding is named, and the run exits 4: neither a
+   pass nor a product failure; run it again. A cycle counts only when the state reads `T` after the STOP and again
+   after `bg`; the run exits 1 when a requested cycle did not count, or when no READY line was seen (the filter selected
    no suspend test). The player is resumed on every way out, Ctrl-C included, and a timer started on the device
    resumes it 60 s after `bg` when adb is lost while it is stopped (`needs-device-validation`); no STOP is sent
    before the device confirmed that timer. The driver's adb calls are bounded to 10 s each: with a hung adb the
@@ -399,8 +403,9 @@ A release candidate adds the certification matrix (item 8): the Win64 standalone
    personal team can provision it), then `run-ios-player.sh <handoff>/xcode --device <udid> --team <id>`
    (`xcrun devicectl list devices`). `--suspend-cycles` drives `DeviceSuspendResumeTests` (#1132): it
    backgrounds the app (Settings) and brings it back after the player logs `TURBOHTTP_SUSPEND_READY`
-   (`cycles=<n>`, and optional `bg=<s>` background time and `gap=<s>` after each resume). With `--integration
-   --filter DeviceRealSocketSuspendResumeTests` it drives the real-socket row (#1289): a pooled HTTP/2 connection
+   (`cycles=<n>`, and optional `bg=<s>` background time and `gap=<s>` after each resume). An inconclusive suspend
+   test is named and fails the launch (exit 1): iOS chooses the moment of the freeze, so the driver cannot aim at a
+   Ping. With `--integration --filter DeviceRealSocketSuspendResumeTests` it drives the real-socket row (#1289): a pooled HTTP/2 connection
    and a wss connection to public servers across four 30 s suspensions.
    Network rows (#99): build with `--integration --filter 'DeviceNetworkChangeTests.SameClients'` and run on a
    phone with cellular data. The instruction for each step is shown on the screen (Wi-Fi off, Airplane Mode on,
@@ -408,7 +413,8 @@ A release candidate adds the certification matrix (item 8): the Win64 standalone
    'DeviceNetworkChangeTests.Nat64'` on a DNS64/NAT64 Wi-Fi network (macOS Internet Sharing, Option-click,
    "Create NAT64 Network"), the run checks a name and an IPv4 literal on both backends.
    The iOS 26.4 simulator keeps a backgrounded player's process running (only the player loop stops), so a
-   suspension is only real on a device: `DeviceSuspendResumeTests` fails on the simulator by design.
+   suspension is only real on a device: `DeviceSuspendResumeTests` ends inconclusive on the simulator by design, and
+   the driver fails the launch.
 
    **iOS suspend/resume row (#1132), by hand** (the automated device row is `--suspend-cycles` above). `build-player.sh` has no iOS target and the test player
    does not background itself, so the `ws-suspend-resume` row (item 4) runs from the player smoke built in

@@ -97,25 +97,35 @@ recorded in the PR and in this table.
   `RawSocketWebSocketTransport` (#854): resolve under a timeout, connect with `HappyEyeballsConnector` and the
   NAT64 literal fallback, wrap the socket in its base stream. It keeps no state: the caller passes the lookup
   source, the NAT64 cache, the socket I/O mode and what a timeout becomes. The pool passes its shared DNS
-  lookups (#855) and its NAT64 cache (#818); the WebSocket transport passes neither and always uses
-  `NetworkStream`.
+  lookups (#855) and its NAT64 cache (#818); the WebSocket transport passes neither and takes the socket I/O mode
+  from `WebSocketConnectionOptions.SocketIoMode` (#1964). The host of a direct dial comes from
+  `WireHost.ConnectHost` (`Core.Internal`, both transports), which turns an interface name in an IPv6 zone id into
+  its index (`InterfaceZone`, `if_nametoindex`) before DNS, or returns the error that fails the request (#825).
 - Socket I/O modes (`SocketIoMode`, #38): `NetworkStream` (default; `HoldingNetworkStream` with its
   `SocketHandleHold`), `Saea` (`SaeaSocketChannel`) and `PollSelect` (`PollSelectSocketChannel`). The two
   channels implement `ISocketChannel`, which `SocketChannelStream` makes a `Stream`; cancelling an operation
   disposes the channel (`SocketChannelCancellation`). Close order and wait bounds are an immutable
   `SocketChannelOptions` passed to the constructor (production: `Default`), and tests watch the channels through
-  its `ISocketChannelObserver`; do not add static switches or test hooks (#844).
-- A socket operation abandoned while pending is recorded in `AbandonedSocketIo` (`Core.Internal`), which holds
-  back the next socket until it ended, for at most the readonly `SettleTimeout`. A test gives its own bound to one
-  entry through `IAbandonedIoSettleTimeout` on its stream, and to one wait as the argument of
+  its `ISocketChannelObserver`; do not add static switches or test hooks (#844). The WebSocket transport passes
+  `disposeWaits: false`, because its stream is disposed inside token callbacks: the dispose is
+  `ISocketChannel.BeginDispose`, which does not wait for the thread that closes the socket. The HTTP pool waits.
+- A socket operation abandoned while pending is recorded in `AbandonedSocketIo` (`Core.Internal`), which in
+  IL2CPP players holds back the next socket until it ended, for at most `Il2CppSettleTimeout`. On other runtimes
+  the readonly `SettleTimeout` is zero: nothing is recorded and no socket waits (#531). A test turns the gate on
+  for one entry through `IAbandonedIoSettleTimeout` on its stream, and for one wait as the argument of
   `WaitForSettledAsync` (#1957).
 - `TcpConnectionPool` test seams (DNS resolver, TLS provider resolver, proxy cap) are one immutable
   `TcpConnectionPoolSeams` passed to its internal constructor; the public constructors pass `Default` (#1958).
 - TLS providers behind `ITlsProvider`/`TlsProviderSelector`: `SslStream` (OS-negotiated protocol,
   TLS 1.2 minimum enforced after handshake, ALPN via runtime probe) and BouncyCastle. Auto selection
-  and the fallback rules are in `platform.md`.
+  and the fallback rules are in `platform.md`. BouncyCastle runs the handshake input that can reach the platform
+  verifier on `PlatformVerifierThread`, one new thread per step and at most 16 at once, so no pool thread blocks
+  on a verdict (#923).
 - HTTP/1.1: `Http11RequestSerializer`, `Http11ResponseParser`, `Http11ResponseBodySource`; framing
-  headers are transport-owned; CR/LF/token validation at serialization.
+  headers are transport-owned; CR/LF/token validation at serialization. `BufferedStreamReader` races every
+  pending read, head reads included, without allocating a race per read. A direct request that finds an idle
+  HTTP/1.1 connection (`TcpConnectionPool.TryGetIdleConnection`) goes to the exchange without an attempt method
+  around it, unless its origin may still negotiate HTTP/2 (#120, #736).
 - HTTP/2: `Http2ConnectionManager` → `Http2Connection`, `HpackEncoder`/`HpackDecoder`, pooled `Http2Stream`.
   `Http2Connection` routes frames and owns the stream and connection state changes. One read loop owns inbound
   frames; `_writeLock` serializes outbound frames; `_streamCreateLock` orders stream creation with SETTINGS,
@@ -123,7 +133,8 @@ recorded in the PR and in this table.
   (DATA, the control-frame queue), `.Admission` (accepting and counting streams, drain), `.Liveness` (when to
   PING, SETTINGS ACK deadline), `.Timers` and `.IdleClose` (loops that run only while they have work),
   `.Lifecycle` (resets, stream credit, stall scan, failure, dispose) and `.LoopTrace` (test builds only: where
-  the background loops are, for the pool leak check). Failure and dispose cancel the connection token through
+  the background loops are and which callbacks of the connection token began and ended, for the pool leak check;
+  `Http2LivenessProbe.Trace.cs` does the same for a PING cycle, #1719). Failure and dispose cancel the connection token through
   `CancelConnection`, which never throws, so a throwing callback cannot stop the teardown (#1719). Its parts hold their own state and state
   the owner of each field; those that call back do it through a nested `IHost` interface, so each is tested
   without a connection:

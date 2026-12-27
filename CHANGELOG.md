@@ -198,8 +198,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   size.
 - With `SocketIoMode.Saea` or `SocketIoMode.PollSelect`, the synchronous `Read` and `Write` of a connection leased
   from `TcpConnectionPool` throw `NotSupportedException` instead of blocking a thread on the asynchronous
-  operation. Use `ReadAsync` and `WriteAsync`. Requests, WebSockets and the default `NetworkStream` mode are not
-  affected.
+  operation. Use `ReadAsync` and `WriteAsync`. Requests, `WebSocketClient` and the default `NetworkStream` mode
+  are not affected. A stream taken directly from `RawSocketWebSocketTransport.ConnectAsync` with `Saea` or
+  `PollSelect` refuses the synchronous calls too.
 - `JsonUtilitySerializer`: when an element of a top-level JSON array repeats a member name, `JsonUtility` decides
   which value is kept, as it already did for a single object. 1.1.1 kept the last value in arrays (#1904).
 - Fewer allocations for idempotent HTTP/1.1 requests on a reused connection, proxied ones included (one token
@@ -209,6 +210,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A request that reuses an HTTP/2 connection waits in fewer async layers. A small GET (ten request headers, an
   empty 200 response) allocates 3,792 bytes, against 4,648 just before this change (#1956). Measured on an
   optimized .NET 8 build, not on Mono or IL2CPP; 1.1.1 was not measured.
+- A warm HTTP/1.1 request (direct, reused connection, no retry) allocates about 1,100 to 1,250 bytes less than
+  just before this change (#120). Measured with `Tools~/bench` on loopback with an optimized .NET (CoreCLR) build,
+  not on Mono, IL2CPP or a device.
+- BouncyCastle TLS: certificate verification no longer blocks a thread-pool thread (#923). The effect on Android
+  has not been measured on a device.
+- Windows with `TlsBackend.BouncyCastle`: the crypt32 verifier no longer disables the Windows root auto-update
+  (`CERT_CHAIN_DISABLE_AUTH_ROOT_AUTO_UPDATE`). It still searches only cached URLs, so by Microsoft's
+  documentation a root that is not installed yet may still be rejected; this was not checked on Windows (#938).
+  AIA fetching and revocation checks stay off.
+- Outside IL2CPP players a new connection no longer waits, for up to 1 s, for a socket operation that was
+  abandoned while pending; IL2CPP players behave as before (#531). Not run in a Mono player.
+- Android background networking no longer makes a blocking JNI call per request once its plugin is initialized
+  (#983). Not checked on a device or emulator.
+- `AndroidBackgroundWorkConfig.GuardGraceMilliseconds` is obsolete: it has no effect, so remove the assignment.
+  `BackgroundBudgetMilliseconds` sets when a paused app's requests expire.
 
 ### Added
 - `Http2Options.Enabled` (default `true`) keeps a client on HTTP/1.1. A server that answers
@@ -222,6 +238,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `PluginContext.RegisterInterceptor(IHttpInterceptor, InterceptorPlacement)` and `InterceptorPlacement`.
 - `ConcurrencyLimiter.AcquireLeaseAsync(string, CancellationToken)`.
 - `UHttpErrorType.TlsError`.
+- `WebSocketConnectionOptions.SocketIoMode` selects the socket I/O mode of a WebSocket connection:
+  `NetworkStream` (default), `Saea` or `PollSelect` (#1964). `ConnectionPool.SocketIoMode` covers HTTP only.
+  `Saea` and `PollSelect` are not yet validated for WebSocket on an IL2CPP player (#2012).
 - `StreamingOptions.StreamingResponseIdleTimeoutMs` (default 0, off): a read of a streamed response body that
   waits this long with no body byte arriving fails with `UHttpException` (`Timeout`), and the HTTP/1.1
   connection is closed or the HTTP/2 stream is reset.
@@ -327,6 +346,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   another until the stack overflows.
 - Direct `ws://` and `wss://` connections to a scoped IPv6 literal dial with the zone id, and a TLS provider gets an
   IPv6 literal without brackets or zone. Device validation is pending (#1621).
+- An interface name as the zone id of an IPv6 literal (`http://[fe80::1%25eth0]/`, `ws://` alike) is dialled
+  as that interface's index; Mono failed it with `Invalid arguments`. A name that matches no interface, or a zone
+  id longer than 64 characters or with characters other than RFC 3986 unreserved ones, fails with
+  `InvalidRequest`; an empty zone id counts as no zone. On Windows use the number. Not confirmed in a player on a
+  real link-local address (#825, #1621).
+- `FileDownloader`: on Windows, a destination whose `.part` path is over the runtime's path limit now fails with
+  `PathTooLongException` before the request, instead of `DirectoryNotFoundException` after it. Not yet run on
+  Windows (#1497).
 - HTTP/2 no longer sends the body of an `Expect: 100-continue` request when the final response arrives before
   the wait for the 100 has started.
 - `ProxySettings.Validate` rejects a password that `NetworkCredential` cuts at a NUL, instead of the client

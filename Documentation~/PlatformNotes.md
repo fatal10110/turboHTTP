@@ -181,6 +181,8 @@ ATS does not apply to raw sockets, so `Info.plist` ATS keys do not affect TurboH
 #### IPv6 and NAT64
 App Store submission requires IPv6 support. TurboHTTP uses standard C# sockets with IPv6 and resolves names with Happy Eyeballs (RFC 8305), so on a DNS64/NAT64 network a hostname resolves to the synthesized IPv6 addresses. On a NAT64/DNS64 network connect to hostnames, not IPv4 literals: DNS64 synthesizes nothing for `http://203.0.113.5/`. The transport has an RFC 7050 fallback for literals (it discovers the NAT64 prefix through `ipv4only.arpa` and retries on the synthesized address). Each connection pool remembers the prefixes, and the literals that had no IPv4 route, for 30 seconds and connects those literals to the synthesized addresses at once; a failed connect through that memory drops it and goes back to the direct address. On iOS and macOS IL2CPP players the connect error arrives as a raw errno value; the transport maps these values, but that the fallback triggers there is not confirmed on a device (#1287), so do not rely on it. The fallback never synthesizes an address for a link-local (169.254.0.0/16), multicast or broadcast literal. Under the well-known prefix 64:ff9b::/96 it also skips private and other non-global literals (RFC 6052 section 3.1). When the fallback skips a literal, the original connect error is reported.
 
+**Link-local addresses.** To reach a link-local address, give the interface as the zone id, written `%25` in a URL: by its name, `http://[fe80::1%25eth0]:8080/`, or by its number, `http://[fe80::1%252]:8080/` (`ws://` and `wss://` alike). A name that matches no interface fails with `InvalidRequest`, and so does a zone id that is longer than 64 characters or has characters other than RFC 3986 unreserved ones; the address is never dialled without that zone. An empty zone id (`%25` with nothing after it) counts as no zone, and the address is dialled without one. On Windows use the number. The zone is not sent to the server. A player has not yet confirmed this on a real link-local address (#825, #1621).
+
 **Not verified in v1.0:** none of this has run on a real IPv6-only (DNS64/NAT64) network. The v1.0 device runs covered Wi-Fi, cellular, Airplane Mode and the switches between them, but not NAT64. The device row is #1283 (v1.1). Before an App Store submission, test your app on Apple's recommended IPv6-only network (macOS Internet Sharing, "Create NAT64 Network").
 
 ### Android (IL2CPP)
@@ -197,7 +199,7 @@ selected).
 With the Android Player Settings define `TURBOHTTP_BACKGROUND_NETWORKING`, the build includes
 `Plugins/Android/TurboHttpBackground.androidlib`, a Gradle library that declares its own
 `androidx.work:work-runtime` dependency (no Gradle template edits; WorkManager's manifest entries are
-merged only then). `options.UseBackgroundNetworking()` then holds an in-process guard per request.
+merged only then). `options.UseBackgroundNetworking()` then gives each request a background scope.
 **Supported editors (Android).** Unity 2022.3 (AGP 7.1.2 up to 2022.3.37f1, AGP 7.4.2 from 2022.3.38f1) and
 Unity 6000.x (AGP 8.x and 9.x). The `TurboHttpBackground.androidlib` module declares its `namespace` and uses a
 `lint {}` block, which every AGP these editors ship (7.1.2 and later) provides; the manifest `package` keeps the
