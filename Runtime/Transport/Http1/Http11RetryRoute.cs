@@ -13,48 +13,31 @@ namespace TurboHTTP.Transport.Http1
     /// a newly connected socket to the origin, or a new proxy connection (with a new CONNECT tunnel
     /// when <see cref="EstablishTunnel"/>), never the next idle one. It is the acquire-fresh-lease
     /// strategy of the single stale retry (<see cref="AcquireFreshLeaseAsync"/>, #826) as a value, not
-    /// a delegate, so the request path allocates nothing for a retry it rarely takes.
+    /// a delegate, so a direct request allocates nothing for a retry it rarely takes.
     /// </summary>
     internal readonly struct Http11RetryRoute
     {
-        private Http11RetryRoute(
-            bool viaProxy,
-            string host,
-            int port,
-            bool secure,
-            string proxyHost,
-            int proxyPort,
-            string poolKeyOverride,
-            bool establishTunnel,
-            ProxySettings proxy,
-            string proxyAuthorization,
-            bool offerHttp2)
+        // Null for a direct connection: the request's state machine carries this value, so the fields only a proxied
+        // request needs stay out of it (#120).
+        private readonly ProxyLeg _proxyLeg;
+
+        private Http11RetryRoute(string host, int port, bool secure, bool offerHttp2, ProxyLeg proxyLeg)
         {
-            ViaProxyConnection = viaProxy;
             Host = host;
             Port = port;
             Secure = secure;
-            ProxyHost = proxyHost;
-            ProxyPort = proxyPort;
-            PoolKeyOverride = poolKeyOverride;
-            EstablishTunnel = establishTunnel;
-            Proxy = proxy;
             OfferHttp2 = offerHttp2;
-            Hop = !viaProxy ? default : establishTunnel ? ProxyHop.Tunnel : ProxyHop.Forward(proxyAuthorization);
+            _proxyLeg = proxyLeg;
         }
 
         /// <summary>True through a forward proxy or CONNECT tunnel; false for a direct connection.</summary>
-        public bool ViaProxyConnection { get; }
+        public bool ViaProxyConnection => _proxyLeg != null;
 
         /// <summary>The origin (direct), the tunnel target, or the forwarded origin (forward proxy, #1504).</summary>
         public string Host { get; }
         public int Port { get; }
         public bool Secure { get; }
-        public string ProxyHost { get; }
-        public int ProxyPort { get; }
-        public string PoolKeyOverride { get; }
-        public bool EstablishTunnel { get; }
-        public ProxySettings Proxy { get; }
+        public bool EstablishTunnel => _proxyLeg != null && _proxyLeg.EstablishTunnel;
 
         /// <summary>
         /// False when a new TLS connection on this route offers only <c>http/1.1</c>: HTTP/2 is switched off,
@@ -66,10 +49,10 @@ namespace TurboHTTP.Transport.Http1
         /// How the request head is written on this route, the first attempt and the retry alike (#834): the
         /// <c>Proxy-Authorization</c> of a forward proxy never goes into a tunnel or to an origin.
         /// </summary>
-        public ProxyHop Hop { get; }
+        public ProxyHop Hop => _proxyLeg == null ? default : _proxyLeg.Hop;
 
         public static Http11RetryRoute Direct(string host, int port, bool secure, bool offerHttp2) =>
-            new Http11RetryRoute(false, host, port, secure, null, 0, null, false, null, null, offerHttp2);
+            new Http11RetryRoute(host, port, secure, offerHttp2, proxyLeg: null);
 
         /// <summary>
         /// A route through a proxy. <paramref name="proxyAuthorization"/> is the <c>Proxy-Authorization</c> of a
@@ -86,17 +69,11 @@ namespace TurboHTTP.Transport.Http1
             string proxyAuthorization,
             bool offerHttp2) =>
             new Http11RetryRoute(
-                true,
                 targetHost,
                 targetPort,
                 secure: false,
-                proxyHost,
-                proxyPort,
-                poolKeyOverride,
-                establishTunnel,
-                proxy,
-                proxyAuthorization,
-                offerHttp2);
+                offerHttp2,
+                new ProxyLeg(proxyHost, proxyPort, poolKeyOverride, establishTunnel, proxy, proxyAuthorization));
 
         /// <summary>
         /// A proxy connection ready for the request on this route (<see cref="ViaProxyConnection"/>
@@ -110,13 +87,13 @@ namespace TurboHTTP.Transport.Http1
             CancellationToken ct)
         {
             return proxyConnector.AcquirePreparedLeaseAsync(
-                ProxyHost,
-                ProxyPort,
-                PoolKeyOverride,
-                EstablishTunnel,
+                _proxyLeg.Host,
+                _proxyLeg.Port,
+                _proxyLeg.PoolKey,
+                _proxyLeg.EstablishTunnel,
                 Host,
                 Port,
-                Proxy,
+                _proxyLeg.Proxy,
                 context,
                 ct,
                 skipIdle,
@@ -146,12 +123,13 @@ namespace TurboHTTP.Transport.Http1
         /// <summary>
         /// The key a connection acquired on this route is published under when it negotiated HTTP/2. Built for
         /// the retry, not kept from the first attempt: the new tunnel authenticates with the credentials
-        /// <see cref="Proxy"/> has now, and a tunnel is never shared across proxy credentials (#835).
+        /// the proxy settings have now, and a tunnel is never shared across proxy credentials (#835).
         /// </summary>
         public RouteKey BuildHttp2RouteKey(ProxyConnector proxyConnector)
         {
             return ViaProxyConnection
-                ? RouteKey.Tunnel(Host, Port, proxyConnector.GetTunnelProxyKeyHost(ProxyHost, Proxy), ProxyPort)
+                ? RouteKey.Tunnel(
+                    Host, Port, proxyConnector.GetTunnelProxyKeyHost(_proxyLeg.Host, _proxyLeg.Proxy), _proxyLeg.Port)
                 : RouteKey.Direct(Host, Port);
         }
 
@@ -170,6 +148,33 @@ namespace TurboHTTP.Transport.Http1
                 return lease.Connection.NegotiatedAlpnProtocol == AlpnProtocols.H2;
 
             return EstablishTunnel && proxyConnector.IsHttp2Tunnel(lease);
+        }
+
+        /// <summary>The proxy connection of a proxied request. Immutable; one per proxied request.</summary>
+        private sealed class ProxyLeg
+        {
+            internal ProxyLeg(
+                string host,
+                int port,
+                string poolKey,
+                bool establishTunnel,
+                ProxySettings proxy,
+                string proxyAuthorization)
+            {
+                Host = host;
+                Port = port;
+                PoolKey = poolKey;
+                EstablishTunnel = establishTunnel;
+                Proxy = proxy;
+                Hop = establishTunnel ? ProxyHop.Tunnel : ProxyHop.Forward(proxyAuthorization);
+            }
+
+            internal string Host { get; }
+            internal int Port { get; }
+            internal string PoolKey { get; }
+            internal bool EstablishTunnel { get; }
+            internal ProxySettings Proxy { get; }
+            internal ProxyHop Hop { get; }
         }
     }
 }

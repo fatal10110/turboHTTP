@@ -785,6 +785,45 @@ namespace TurboHTTP.Transport.Tcp
         }
 
         /// <summary>
+        /// The idle connection <see cref="GetConnectionOrSkipAsync"/> would return, when one and a per-host permit
+        /// are free right now; otherwise null, with nothing taken (also on a disposed pool). Never waits and never
+        /// dials, so a request that reuses a connection needs no async method for the acquire (#120).
+        /// </summary>
+        internal ConnectionLease TryGetIdleConnection(string host, int port, bool secure)
+        {
+            if (Volatile.Read(ref _disposed) != 0)
+                return null;
+
+            var poolKey = _connectionKeys.Get(host, port, null, secure ? 1 : 0);
+            if (!_idleConnections.TryGetValue(poolKey, out var idle) || idle.IsEmpty)
+                return null;
+
+            EvictSemaphoresIfNeeded(poolKey);
+            var semaphore = AcquirePermitReference(poolKey, _maxConnectionsPerHost);
+            if (!semaphore.Wait(0, CancellationToken.None))
+            {
+                semaphore.RemoveReference();
+                return null;
+            }
+
+            // The permit is owned from here: the lease takes it, every other path returns it.
+            try
+            {
+                var connection = TakeIdleConnection(poolKey);
+                if (connection != null)
+                    return TrackLease(semaphore, endpointPermit: null, connection);
+            }
+            catch
+            {
+                semaphore.ReleasePermit();
+                throw;
+            }
+
+            semaphore.ReleasePermit();
+            return null;
+        }
+
+        /// <summary>
         /// Acquire a newly connected socket, bypassing the idle connections. Used for the one retry after
         /// a reused connection failed or stayed silent (RFC 9112 section 9.3.1: "open a new
         /// connection"): when NAT dropped every idle connection at once, the next idle one is just
@@ -1076,30 +1115,9 @@ namespace TurboHTTP.Transport.Tcp
                 if (Volatile.Read(ref _disposed) != 0)
                     throw new ObjectDisposedException(nameof(TcpConnectionPool));
 
-                // Try an idle connection, the most recently returned first (#852): it is the least likely to
-                // be dead, and the ones below it age out under steady load instead of being refreshed in turn.
-                if (!skipIdle && _idleConnections.TryGetValue(poolKey, out var idle))
-                {
-                    while (idle.TryPop(out var candidate))
-                    {
-                        if (candidate.IsAlive && (DateTime.UtcNow - candidate.LastUsed) < _connectionIdleTimeout)
-                        {
-                            // Drain any unexpected bytes from a previous response.
-                            // If the server sent extra data after the last response body,
-                            // reading it here prevents data leakage between requests.
-                            if (HasUnexpectedData(candidate))
-                            {
-                                candidate.Dispose();
-                                continue;
-                            }
-
-                            candidate.IsReused = true;
-                            candidate.LastUsed = DateTime.UtcNow;
-                            return new ValueTask<ConnectionLease>(TrackLease(semaphore, endpointPermit, candidate));
-                        }
-                        candidate.Dispose();
-                    }
-                }
+                var reused = skipIdle ? null : TakeIdleConnection(poolKey);
+                if (reused != null)
+                    return new ValueTask<ConnectionLease>(TrackLease(semaphore, endpointPermit, reused));
 
                 // No reusable connection — create new
                 return new ValueTask<ConnectionLease>(CreateConnectionLeaseAsync(
@@ -1117,6 +1135,35 @@ namespace TurboHTTP.Transport.Tcp
                 ReleasePermits(semaphore, endpointPermit);
                 throw;
             }
+        }
+
+        /// <summary>
+        /// Takes a reusable idle connection, the most recently returned first (#852): it is the least likely to be
+        /// dead, and the ones below it age out under steady load instead of being refreshed in turn. Closes the
+        /// unusable ones it finds on the way; null when none is left.
+        /// </summary>
+        private PooledConnection TakeIdleConnection(string poolKey)
+        {
+            if (!_idleConnections.TryGetValue(poolKey, out var idle))
+                return null;
+
+            while (idle.TryPop(out var candidate))
+            {
+                // Unexpected bytes: the server sent extra data after the last response body, which must never
+                // reach the next request.
+                if (candidate.IsAlive &&
+                    (DateTime.UtcNow - candidate.LastUsed) < _connectionIdleTimeout &&
+                    !HasUnexpectedData(candidate))
+                {
+                    candidate.IsReused = true;
+                    candidate.LastUsed = DateTime.UtcNow;
+                    return candidate;
+                }
+
+                candidate.Dispose();
+            }
+
+            return null;
         }
 
         private async Task<ConnectionLease> CreateConnectionLeaseAsync(

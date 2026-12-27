@@ -67,7 +67,7 @@ namespace TurboHTTP.Transport
                 return;
             }
 
-            // The one async frame of the transport around a request that reuses an HTTP/2 connection (#1956): it owns
+            // The one async frame of the transport around a request that reuses a connection (#1956, #120): it owns
             // the deadline and awaits the first attempt; repeats and cold paths have their own methods. A local that
             // lives across the await costs every request its size.
             try
@@ -75,22 +75,24 @@ namespace TurboHTTP.Transport
                 using var deadline = StartDeadline(request, context, cancellationToken);
                 var dialHost = RequestPreflight.PrepareAttempts(request, context, out var proxy);
                 Http2Connection reused = null;
+                bool needsMapping = false;
                 Exception failure;
                 try
                 {
                     await StartFirstAttempt(
-                            request, handler, context, dialHost, proxy, deadline, cancellationToken, out reused)
+                            request, handler, context, dialHost, proxy, deadline, cancellationToken,
+                            out reused, out needsMapping)
                         .ConfigureAwait(false);
                     return;
                 }
                 catch (Exception ex)
                 {
-                    failure = reused == null
-                        ? ex
-                        : EndFailedReuse(ex, reused, request, context, deadline, cancellationToken);
+                    failure = needsMapping
+                        ? EndFailedReuse(ex, reused, request, context, deadline, cancellationToken)
+                        : ex;
                     if (!CanRepeat(failure, request, h2Attempt: 0, deadline))
                     {
-                        if (reused == null)
+                        if (!needsMapping)
                             throw;
 
                         ExceptionDispatchInfo.Capture(failure).Throw();
@@ -149,10 +151,11 @@ namespace TurboHTTP.Transport
         }
 
         /// <summary>
-        /// Starts the first attempt. A request that can join an open HTTP/2 connection right away gets that
-        /// connection's own task, with no async layer between: <paramref name="reused"/> is the connection, and the
-        /// caller passes a failure through <see cref="EndFailedReuse"/>. Every other request, and one that has to wait
-        /// or to dial, takes <see cref="DispatchAttemptAsync"/>, which maps its own failure.
+        /// Starts the first attempt. A request that can use an open connection right away gets the task of that
+        /// exchange, with no async layer between: an HTTP/2 connection, which is <paramref name="reused"/>, or an idle
+        /// HTTP/1.1 connection (#120). <paramref name="needsMapping"/> is then true, and the caller passes a failure
+        /// through <see cref="EndFailedReuse"/>. Every other request, and one that has to wait or to dial, takes
+        /// <see cref="DispatchAttemptAsync"/>, which maps its own failure.
         /// </summary>
         private Task StartFirstAttempt(
             UHttpRequest request,
@@ -162,28 +165,69 @@ namespace TurboHTTP.Transport
             ProxySettings proxy,
             RequestDeadline deadline,
             CancellationToken cancellationToken,
-            out Http2Connection reused)
+            out Http2Connection reused,
+            out bool needsMapping)
         {
             var secure = RequestPreflight.IsHttps(request);
             var allowHttp2 = secure && _http2Enabled;
             var route = RouteKey.Direct(dialHost, request.Uri.Port);
             reused = allowHttp2 && proxy == null ? _h2Dispatcher.FindReusableHttp2(route) : null;
-            if (reused == null)
+            needsMapping = proxy == null;
+            if (reused != null)
             {
-                return DispatchAttemptAsync(
-                    request, handler, context, route, secure, proxy, allowHttp2, deadline, cancellationToken);
+                // Direct: a caller Proxy-Authorization never goes out (#833).
+                var directRequest = ProxyConnector.PrepareDirectRequest(request);
+                context.RecordEvent("TransportH2Reuse");
+                return _h2Dispatcher.StartOnH2Connection(
+                    reused, directRequest, inTunnel: false, handler, context, deadline.Token, cancellationToken);
             }
 
-            // Direct: a caller Proxy-Authorization never goes out (#833).
-            var directRequest = ProxyConnector.PrepareDirectRequest(request);
-            context.RecordEvent("TransportH2Reuse");
-            return _h2Dispatcher.StartOnH2Connection(
-                reused, directRequest, inTunnel: false, handler, context, deadline.Token, cancellationToken);
+            if (proxy == null)
+            {
+                var direct = ProxyConnector.PrepareDirectRequest(request);
+                var lease = TryTakeIdleHttp11(route, secure, allowHttp2, deadline.Token, out var retryRoute);
+                if (lease != null)
+                {
+                    context.RecordEvent("TransportConnecting");
+                    return _http11Dispatcher.DispatchHttp11WithStaleRetryAsync(
+                        retryRoute, lease, direct, handler, context, deadline, cancellationToken);
+                }
+            }
+
+            needsMapping = false;
+            return DispatchAttemptAsync(
+                request, handler, context, route, secure, proxy, allowHttp2, deadline, cancellationToken);
         }
 
         /// <summary>
-        /// After a failure on the connection <see cref="StartFirstAttempt"/> reused: evicts it when it takes no more
-        /// streams, then maps the failure, both before the decision to repeat the request.
+        /// An idle connection the request may use for HTTP/1.1 without a wait, a dial or a claim, or null with nothing
+        /// taken: then <see cref="DispatchAttemptAsync"/> decides, which would take the same connection from the pool.
+        /// Never for an origin that may still negotiate HTTP/2: its requests share one dial (#736).
+        /// </summary>
+        private ConnectionLease TryTakeIdleHttp11(
+            RouteKey route, bool secure, bool allowHttp2, CancellationToken ct, out Http11RetryRoute retryRoute)
+        {
+            retryRoute = default;
+            if (ct.IsCancellationRequested || (allowHttp2 && !_h2Manager.IsKnownHttp11(route)))
+                return null;
+
+            bool offerHttp2 = allowHttp2 && !_h2Manager.RequiresHttp11(route);
+            var lease = _pool.TryGetIdleConnection(route.Host, route.Port, secure);
+            if (lease != null && offerHttp2 && lease.Connection.NegotiatedAlpnProtocol == AlpnProtocols.H2)
+            {
+                // An HTTP/2 hand-off, which has claims to settle: DispatchAttemptAsync takes it again.
+                lease.ReturnToPool();
+                return null;
+            }
+
+            retryRoute = Http11RetryRoute.Direct(route.Host, route.Port, secure, offerHttp2);
+            return lease;
+        }
+
+        /// <summary>
+        /// After a failure on the connection <see cref="StartFirstAttempt"/> reused: evicts an HTTP/2 one
+        /// (<paramref name="connection"/>, null for HTTP/1.1) when it takes no more streams, then maps the failure,
+        /// both before the decision to repeat the request.
         /// </summary>
         private Exception EndFailedReuse(
             Exception failure,
@@ -193,7 +237,7 @@ namespace TurboHTTP.Transport
             RequestDeadline deadline,
             CancellationToken cancellationToken)
         {
-            if (!connection.AcceptsNewStreams)
+            if (connection != null && !connection.AcceptsNewStreams)
                 _h2Manager.EvictIfUnusable(connection);
 
             return DispatchFailureMapper.MapDispatchAttemptFailure(

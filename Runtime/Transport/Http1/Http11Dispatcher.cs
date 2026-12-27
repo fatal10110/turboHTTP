@@ -112,6 +112,25 @@ namespace TurboHTTP.Transport.Http1
                 lease?.Dispose();
             }
 
+            // In a method of its own: what only the retry needs adds nothing to the state of every request (#120).
+            return await RetryOnFreshConnectionAsync(
+                    route, request, handler, context, deadline, callerToken, interceptBasicProxyChallenge)
+                .ConfigureAwait(false);
+        }
+
+        /// <summary>
+        /// The one repeat of <see cref="DispatchHttp11WithStaleRetryAsync"/>, on a new connection from
+        /// <paramref name="route"/>, once the first attempt ended and its lease is disposed.
+        /// </summary>
+        private async Task<LeaseDispatchResult> RetryOnFreshConnectionAsync(
+            Http11RetryRoute route,
+            UHttpRequest request,
+            IHttpHandler handler,
+            RequestContext context,
+            RequestDeadline deadline,
+            CancellationToken callerToken,
+            bool interceptBasicProxyChallenge)
+        {
             // The first-byte bound cancelled the request's token to end the silent read: the retry gets a new
             // one under the same deadline (#823).
             if (deadline.FirstByteExpired)
@@ -146,8 +165,8 @@ namespace TurboHTTP.Transport.Http1
                     return LeaseDispatchResult.ResponseDelivered;
                 }
 
-                // Not armed (#821) and not retried again. The request is replayable (the filter above
-                // retries nothing else), so no committed non-replayable body can fail here.
+                // Not armed (#821) and not retried again. The request is replayable (the filter of
+                // the first attempt retries nothing else), so no committed non-replayable body can fail here.
                 var retryResult = await DispatchOnLeaseAsync(
                         freshLease,
                         request,
@@ -259,18 +278,7 @@ namespace TurboHTTP.Transport.Http1
             if (interceptBasicProxyChallenge && ProxyConnector.IsBasicProxyChallenge(head))
             {
                 // The 407 never reaches the handler: the caller retries once with Basic (#236).
-                // The drain stays under dispose-on-cancel like the head read (#162).
-                bool drained;
-                using (ConnectionCancellation.RegisterDisposeOnCancel(lease.Connection, ct))
-                {
-                    drained = await ProxyConnector.TryDrainProxyChallengeBodyAsync(head, ct).ConfigureAwait(false);
-                }
-
-                ct.ThrowIfCancellationRequested();
-                context.RecordEvent("TransportProxyAuthChallenge");
-                return drained
-                    ? LeaseDispatchResult.ProxyChallengeDrained
-                    : LeaseDispatchResult.ProxyChallengeConnectionUnusable;
+                return await ConsumeProxyChallengeAsync(head, lease, context, ct).ConfigureAwait(false);
             }
 
             // A streamed body outlives the request timeout; its reads are bounded only by the consumer's
@@ -310,6 +318,26 @@ namespace TurboHTTP.Transport.Http1
             return proxyAuthenticationRequired
                 ? LeaseDispatchResult.ProxyAuthenticationRequiredDelivered
                 : LeaseDispatchResult.ResponseDelivered;
+        }
+
+        /// <summary>
+        /// Drains the body of an intercepted 407, under dispose-on-cancel like the head read (#162), and tells
+        /// whether its connection can be used again. The caller owns <paramref name="head"/>.
+        /// </summary>
+        private static async Task<LeaseDispatchResult> ConsumeProxyChallengeAsync(
+            ParsedResponseHead head, ConnectionLease lease, RequestContext context, CancellationToken ct)
+        {
+            bool drained;
+            using (ConnectionCancellation.RegisterDisposeOnCancel(lease.Connection, ct))
+            {
+                drained = await ProxyConnector.TryDrainProxyChallengeBodyAsync(head, ct).ConfigureAwait(false);
+            }
+
+            ct.ThrowIfCancellationRequested();
+            context.RecordEvent("TransportProxyAuthChallenge");
+            return drained
+                ? LeaseDispatchResult.ProxyChallengeDrained
+                : LeaseDispatchResult.ProxyChallengeConnectionUnusable;
         }
 
         /// <summary>
