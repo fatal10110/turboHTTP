@@ -273,8 +273,8 @@ Apple verifiers and the iOS SecTrust bridge behind `TURBOHTTP_BOUNCYCASTLE`. Nat
 them without that define. #937 is in v1.1, before this work, so its condition must become
 `TURBOHTTP_BOUNCYCASTLE || TURBOHTTP_NATIVETLS` (plug-in gate included) or it must wait.
 
-**Linux (D6).** There is no platform verifier API, so "what the platform would reject" has no
-oracle. AWS-LC's verifier is not a safe substitute as shipped: its default trust locations are
+**Linux (D6).** There is no platform verifier API. What Unity's `SslStream` trusts is the oracle since
+#1970: the system bundle file only (`Development~/docs/agents/platform.md`). AWS-LC's verifier is not a safe substitute as shipped: its default trust locations are
 compiled in as `/etc/ssl/cert.pem` and `/etc/ssl/certs`, the unprivileged environment variables
 `SSL_CERT_FILE` and `SSL_CERT_DIR` override them, the serverAuth purpose is applied only on the
 code path that a custom callback replaces, and it accepts SHA-1 certificate signatures.
@@ -657,7 +657,8 @@ on devices, IL2CPP marshalling, Stripping High, the iOS static link, Android pag
 - Whether a UPM Git URL install fetches the repository's full history.
 - The platform-TLS API claims in #429 option 2.
 - Mbed TLS size, TLS 1.3 feature set and post-quantum support; the rustls-ffi licence.
-- Which CA paths Linux distributions use, and what Unity's SslStream trusts on Linux.
+- Which CA paths Linux distributions other than Ubuntu use. What Unity's SslStream trusts on Ubuntu is recorded in
+  `Development~/docs/agents/platform.md` (#1970).
 - Middlebox behaviour with the larger ClientHello.
 - Export-compliance consequences of bundling native crypto.
 - AWS-LC behaviour was read from `main` (5.19.0), not from the tag that will be pinned; nothing was

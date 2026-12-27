@@ -27,6 +27,30 @@ Load for TLS, sockets, IL2CPP/AOT, iOS/Android behavior, timeouts or device vali
   do a plain handshake (HTTP/1.1), an `h2`-only offer throws `PlatformNotSupportedException`.
 - SNI and Host use `Uri.IdnHost`; IP literals get no SNI (#46).
 
+### What Unity's SslStream trusts on Linux (#1970)
+
+**The oracle:** on Mono and IL2CPP a Linux verifier may use only the trust anchors in the system bundle file
+`/etc/ssl/certs/ca-certificates.crt`; environment variables that an unprivileged user can set do not extend them.
+
+Recorded 2026-12-27 in Linux test players (x64) with `TlsBackend.SslStream`, in containers with the
+`ca-certificates` package, against a local TLS server whose chain ends in a private CA:
+
+| Private CA, or change | 2022.3.62f3 Mono and IL2CPP (Ubuntu 20.04, 22.04, 24.04) | 6000.7.0f1 Mono and IL2CPP (22.04, 24.04) | 6000.7.0f1 CoreCLR, experimental (22.04, 24.04) |
+| --- | --- | --- | --- |
+| CA nowhere | rejected | rejected | rejected |
+| CA added to the bundle file | accepted | accepted | accepted |
+| CA only in the hashed directory `/etc/ssl/certs` | rejected | rejected | **accepted** |
+| CA only through `SSL_CERT_FILE` | rejected | rejected | **accepted** |
+| CA only through `SSL_CERT_DIR` | rejected | rejected | **accepted** |
+| Bundle file missing | public and private chains fail (`TlsError: Chain instance is empty.`) | the same | public chain accepted, from the directory |
+
+- CoreCLR uses the certificate handling of .NET, so the oracle above does not hold there: both variables extend what
+  it trusts. With `SSL_CERT_DIR` set, a public chain was rejected on 22.04 (3 of 3 runs) and accepted on 24.04; the
+  cause was not looked at.
+- `UnityPlayer.so` of both versions also contains the path `/etc/ssl/certs/ca-bundle.crt`, and no `/etc/pki` path.
+  Whether it is read when the first file is missing was not tested, nor were other distributions or the Steam Linux
+  Runtime.
+
 ## IL2CPP / AOT
 
 - Banned in TurboHTTP sources (build fails): `Reflection.Emit`, `Expression.Compile`,

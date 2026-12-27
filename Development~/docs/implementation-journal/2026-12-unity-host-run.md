@@ -731,6 +731,7 @@ assemblies of 6.7 in the linker's folder per CPU architecture.
 | #1628 | Linux, API 33 (strace), phone | `fsync` before each rename with the flush on, none with it off. Restart over a leftover `.part` works |
 | #1812 | all | Managed bytes per pending SAEA read, without / with a cancellable token: Mono 243 / 963, IL2CPP 64-bit 212 to 218 / 932, 32-bit 109 / 477 |
 | #865, #1016 | phone arm64, Unity 2022.3, 6000.3.26f1, 6000.7.0f1 | A build with `TURBOHTTP_BACKGROUND_NETWORKING` contains the worker class, WorkManager and its manifest entries, and the smoke passes |
+| #1970 | Linux containers, Unity 2022.3 and 6.7 | A private CA is trusted only from the system bundle file; CoreCLR also takes the hashed directory, `SSL_CERT_FILE` and `SSL_CERT_DIR`. Table in platform.md |
 | #861 | arm64 release build | The APK is 179,919 bytes (1.5%) smaller, `libil2cpp.so` 3.5% |
 
 ### Suspend cycles on the phone
