@@ -109,6 +109,12 @@ recorded in the PR and in this table.
   its `ISocketChannelObserver`; do not add static switches or test hooks (#844). The WebSocket transport passes
   `disposeWaits: false`, because its stream is disposed inside token callbacks: the dispose is
   `ISocketChannel.BeginDispose`, which does not wait for the thread that closes the socket. The HTTP pool waits.
+  Where a close does not abort pending I/O (`ShutdownBeforeClose`), `SaeaSocketChannel` receives into an
+  array-backed caller buffer by waiting with a zero-byte operation and then calling one socket receive (#1813).
+  .NET can end that wait without data, so the channel polls first and, when nothing is readable, continues with
+  one sized receive into its pooled buffer under the same completion source: at most two OS operations per
+  receive, and no blocking receive on an empty socket (#2013). Whether Mono or IL2CPP ends a wait early is open
+  (#1812).
 - A socket operation abandoned while pending is recorded in `AbandonedSocketIo` (`Core.Internal`), which in
   IL2CPP players holds back the next socket until it ended, for at most `Il2CppSettleTimeout`. On other runtimes
   the readonly `SettleTimeout` is zero: nothing is recorded and no socket waits (#531). A test turns the gate on
@@ -116,16 +122,21 @@ recorded in the PR and in this table.
   `WaitForSettledAsync` (#1957).
 - `TcpConnectionPool` test seams (DNS resolver, TLS provider resolver, proxy cap) are one immutable
   `TcpConnectionPoolSeams` passed to its internal constructor; the public constructors pass `Default` (#1958).
-- TLS providers behind `ITlsProvider`/`TlsProviderSelector`: `SslStream` (OS-negotiated protocol,
-  TLS 1.2 minimum enforced after handshake, ALPN via runtime probe) and BouncyCastle. Auto selection
-  and the fallback rules are in `platform.md`. BouncyCastle runs the handshake input that can reach the platform
-  verifier on `PlatformVerifierThread`, one new thread per step and at most 16 at once, so no pool thread blocks
-  on a verdict (#923).
+- TLS providers behind `ITlsProvider`/`TlsProviderSelector`: `SslStream` (TLS 1.2 and 1.3 by name on .NET, the
+  TLS stack's choice on Mono and IL2CPP; TLS 1.2 minimum enforced after handshake, ALPN via runtime probe) and
+  BouncyCastle. Auto selection and the fallback rules are in `platform.md`. BouncyCastle runs the handshake input
+  that can reach the platform verifier on `PlatformVerifierThread`, one new thread per step and at most 16 at once,
+  so no pool thread blocks on a verdict (#923).
 - HTTP/1.1: `Http11RequestSerializer`, `Http11ResponseParser`, `Http11ResponseBodySource`; framing
   headers are transport-owned; CR/LF/token validation at serialization. `BufferedStreamReader` races every
   pending read, head reads included, without allocating a race per read. A direct request that finds an idle
   HTTP/1.1 connection (`TcpConnectionPool.TryGetIdleConnection`) goes to the exchange without an attempt method
-  around it, unless its origin may still negotiate HTTP/2 (#120, #736).
+  around it, unless its origin may still negotiate HTTP/2 (#120, #736). `Http11Exchange` is three steps
+  (`SendRequestAsync`, `WaitForFirstByteAsync`, `ReadHeadAsync`) that `Http11Dispatcher.DispatchOnLeaseAsync`
+  awaits, for the first attempt and for the stale-connection retry (`isRetry`): the steps around the wait
+  normally complete synchronously, so the wait suspends the dispatcher's state machine and none in the exchange
+  (#120). One token registration (`BufferedStreamReader.CloseOnCancel`) covers the whole head phase. The exchange
+  knows no pool, lease or retry; tests drive it alone with `Http11ExchangeRunner`.
 - HTTP/2: `Http2ConnectionManager` → `Http2Connection`, `HpackEncoder`/`HpackDecoder`, pooled `Http2Stream`.
   `Http2Connection` routes frames and owns the stream and connection state changes. One read loop owns inbound
   frames; `_writeLock` serializes outbound frames; `_streamCreateLock` orders stream creation with SETTINGS,
@@ -190,6 +201,11 @@ recorded in the PR and in this table.
 - The frame writer, extensions and message assembler are reference-counted (#84): whoever uses them holds a
   reference, and the last release disposes them, so a `FinalizeClose` on another thread cannot dispose them under
   a send or receive.
+- permessage-deflate context takeover (#1097): `PerMessageDeflateExtension` owns both windows. The outbound one
+  (`SyncFlushDeflater.Window`) is touched only under the message lock, the inbound one
+  (`ContextTakeoverInflater`, a managed decoder, not a kept `DeflateStream`) only on the receive loop.
+  `WebSocketSendPipeline` drops the outbound window when a message is not sent, so no later message refers to
+  bytes the server never saw.
 
 ## Contracts that reviews keep catching
 
