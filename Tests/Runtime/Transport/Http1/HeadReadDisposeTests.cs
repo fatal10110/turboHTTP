@@ -22,7 +22,7 @@ namespace TurboHTTP.Tests.Transport.Http1
                 var stream = new AbandonedReadStream();
                 using var request = new CancellationTokenSource();
                 var reader = new BufferedStreamReader(stream);
-                var read = reader.EnsureBufferedAsync(cancellable ? request.Token : CancellationToken.None);
+                var read = reader.EnsureBufferedAsync(cancellable ? request.Token : CancellationToken.None).AsTask();
                 await stream.ReadPending.ConfigureAwait(false);
 
                 reader.Dispose();
@@ -42,10 +42,10 @@ namespace TurboHTTP.Tests.Transport.Http1
                 var stream = new AbandonedReadStream();
                 using var request = new CancellationTokenSource();
                 using var reader = new BufferedStreamReader(stream);
-                var first = reader.EnsureBufferedAsync(request.Token);
+                var first = reader.EnsureBufferedAsync(request.Token).AsTask();
                 await stream.ReadPending.ConfigureAwait(false);
 
-                var second = reader.EnsureBufferedAsync(request.Token);
+                var second = reader.EnsureBufferedAsync(request.Token).AsTask();
 
                 Assert.IsInstanceOf<InvalidOperationException>(await CaptureAsync(second).ConfigureAwait(false));
                 stream.EndRead("H");

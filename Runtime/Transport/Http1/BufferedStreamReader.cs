@@ -7,6 +7,7 @@ using System.Threading.Tasks;
 using System.Threading.Tasks.Sources;
 using TurboHTTP.Core.Internal;
 using TurboHTTP.Transport.Internal;
+using TurboHTTP.Transport.Tcp;
 
 namespace TurboHTTP.Transport.Http1
 {
@@ -17,7 +18,7 @@ namespace TurboHTTP.Transport.Http1
     /// ends inside the message is always the one fault of <see cref="CreateTruncatedMessageException"/>,
     /// wherever the cut falls (RFC 9112 Section 8).
     /// </summary>
-    internal sealed class BufferedStreamReader : IDisposable, IValueTaskSource<int>
+    internal sealed class BufferedStreamReader : IDisposable, IValueTaskSource<int>, IValueTaskSource<bool>
     {
         /// <summary>
         /// Parses one line of <paramref name="length"/> bytes, its LF included, into
@@ -40,6 +41,9 @@ namespace TurboHTTP.Transport.Http1
 
         private static readonly Action<object> s_abandonRead =
             static state => ((BufferedStreamReader)state).AbandonRead();
+
+        private static readonly Action<object> s_closeOnCancel =
+            static state => ((BufferedStreamReader)state).AbandonReadAndClose();
 
         private static readonly WaitCallback s_failAbandonedRead =
             static state => ((BufferedStreamReader)state).FailAbandonedRead();
@@ -68,6 +72,10 @@ namespace TurboHTTP.Transport.Http1
         private CancellationTokenRegistration _readRegistration;
         private Action _onReadCompleted;
         private int _readState;
+
+        // Set by CloseOnCancel before the first read, then read-only: its registration also abandons the reads of
+        // the head phase, so they need none of their own (#120).
+        private PooledConnection _closedOnCancel;
 
         // Written by whichever of AbandonRead/Dispose wins the Pending->Abandoned CAS, before it
         // queues FailAbandonedRead (the queue publishes it).
@@ -202,6 +210,29 @@ namespace TurboHTTP.Transport.Http1
         }
 
         /// <summary>
+        /// One registration for the whole head phase (#120): when <paramref name="ct"/> fires, a pending read is
+        /// abandoned and <paramref name="connection"/>, which the reader's stream belongs to, is closed
+        /// (<see cref="ConnectionCancellation.Close"/>). Until <see cref="BeginBody"/> every read must use the same
+        /// token; it registers nothing itself. Call it once, before the first read, and dispose the result before
+        /// the connection is pooled or handed to a response body source.
+        /// </summary>
+        internal CancellationTokenRegistration CloseOnCancel(PooledConnection connection, CancellationToken ct)
+        {
+            if (!ct.CanBeCanceled)
+                return default;
+
+            _closedOnCancel = connection;
+            return ct.Register(s_closeOnCancel, this);
+        }
+
+        private void AbandonReadAndClose()
+        {
+            // The read first: its caller sees the cancellation, not the closed connection.
+            AbandonRead();
+            ConnectionCancellation.Close(_closedOnCancel);
+        }
+
+        /// <summary>
         /// Ends the head phase: the final response head was parsed and what follows is its body. From
         /// here on the body may be read. Not called after an interim (1xx) head: another head follows.
         /// Call it while no read is running. Idempotent.
@@ -225,23 +256,37 @@ namespace TurboHTTP.Transport.Http1
         }
 
         /// <summary>
-        /// Waits until at least one byte is buffered. Returns false when the stream ended first.
+        /// Waits until at least one byte is buffered. Returns false when the stream ended first. Await the result
+        /// once, before any other call: that await is what makes the received bytes visible to the reader.
         /// </summary>
-        public async Task<bool> EnsureBufferedAsync(CancellationToken ct)
+        /// <remarks>
+        /// The one wait of a warm request, so it has no state machine (#120): a pending wait is this reader's own
+        /// <see cref="IValueTaskSource{TResult}"/>. It touches no buffer outside the read, which
+        /// <see cref="_readState"/> guards, so it does not count as a running operation (#1176).
+        /// </remarks>
+        public ValueTask<bool> EnsureBufferedAsync(CancellationToken ct)
         {
-            EnterOperation();
+            if (_end > _start && Volatile.Read(ref _disposed) == 0)
+                return new ValueTask<bool>(true);
+
+            ValueTask<int> read;
             try
             {
-                if (_end > _start)
-                    return true;
-
-                _end = await FillBufferAsync(ct).ConfigureAwait(false);
-                return _end > 0;
+                read = FillBufferAsync(ct);
             }
-            finally
+            catch (Exception ex)
             {
-                ExitOperation();
+                return new ValueTask<bool>(Task.FromException<bool>(ex));
             }
+
+            // A read that is not completed is always the race of this reader, whose version stays until the next read.
+            return read.IsCompleted ? EndFillAsync(read) : new ValueTask<bool>(this, _readCore.Version);
+        }
+
+        private async ValueTask<bool> EndFillAsync(ValueTask<int> read)
+        {
+            _end = await read.ConfigureAwait(false);
+            return _end > 0;
         }
 
         /// <summary>Reads one chunk-size line (RFC 9112 Section 7.1) and returns the chunk size.</summary>
@@ -444,8 +489,8 @@ namespace TurboHTTP.Transport.Http1
         /// so the token or Dispose wins and the read is abandoned. The abandoned read keeps the
         /// reader's buffers out of the pool, its fault is observed and its end disposes the
         /// stream. Only one read owns the reader at a time: a second one is refused (#639).
-        /// No allocation per read beyond the token registration; the first pending one also creates the
-        /// completion delegate.
+        /// No allocation per read beyond the token registration, which a head read under
+        /// <see cref="CloseOnCancel"/> does not need; the first pending one also creates the completion delegate.
         /// </summary>
         private ValueTask<int> ReadStreamAsync(byte[] buffer, int count, CancellationToken ct)
         {
@@ -495,9 +540,18 @@ namespace TurboHTTP.Transport.Http1
 
             _readAwaiter = pending.ConfigureAwait(false).GetAwaiter();
 
-            // A token that already fired runs AbandonRead inline here.
-            if (ct.CanBeCanceled)
+            // A token that already fired runs AbandonRead inline here. Under CloseOnCancel the callback may have run
+            // before Pending was published: then the token is seen here, else the callback sees Pending.
+            if (_closedOnCancel != null && !_inBody)
+            {
+                if (ct.IsCancellationRequested)
+                    AbandonRead();
+            }
+            else if (ct.CanBeCanceled)
+            {
                 _readRegistration = ct.Register(s_abandonRead, this);
+            }
+
             _readAwaiter.UnsafeOnCompleted(_onReadCompleted ??= OnReadCompleted);
             return new ValueTask<int>(this, _readCore.Version);
         }
@@ -610,6 +664,22 @@ namespace TurboHTTP.Transport.Http1
         ValueTaskSourceStatus IValueTaskSource<int>.GetStatus(short token) => _readCore.GetStatus(token);
 
         void IValueTaskSource<int>.OnCompleted(
+            Action<object> continuation,
+            object state,
+            short token,
+            ValueTaskSourceOnCompletedFlags flags) =>
+            _readCore.OnCompleted(continuation, state, token, flags);
+
+        // EnsureBufferedAsync: runs once, in the flow that awaited it, which owns _end.
+        bool IValueTaskSource<bool>.GetResult(short token)
+        {
+            _end = _readCore.GetResult(token);
+            return _end > 0;
+        }
+
+        ValueTaskSourceStatus IValueTaskSource<bool>.GetStatus(short token) => _readCore.GetStatus(token);
+
+        void IValueTaskSource<bool>.OnCompleted(
             Action<object> continuation,
             object state,
             short token,

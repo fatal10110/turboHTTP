@@ -88,6 +88,11 @@ It was re-recorded on 2026-12-27 (#120), because later work had brought the gate
 down to about 7900 B, so the old values no longer caught a regression. Other builds ran on that machine (see
 `load_average`): its allocation figures are exact, its latencies are not a reference for `--gate-latency`.
 
+It was re-recorded on 2026-12-28 (#120): the HTTP/1.1 dispatch waits for the response in one async frame instead of
+four, which took about 400 B from the gated 1 KiB HTTP/1.1 rows. This recording had the lowest load average of six. Under
+such load `h1-get-32k-buffered` has two levels about 400 B apart (7950 and 8350 B), and the ungated
+`h1-post-5m-stream` two far more distant ones (11 KB and up to 66 KB); the code before the change shows the same two levels.
+
 The in-Unity counterpart is `Tests/Runtime/Performance/StreamingBenchmarks.cs`: HTTP/1.1 only, budgets checked
 against references measured in the same run (advisory unless `TURBOHTTP_BENCH_GATE_LATENCY=1`).
 
