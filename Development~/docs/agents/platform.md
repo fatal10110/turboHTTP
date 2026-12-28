@@ -5,7 +5,11 @@ Load for TLS, sockets, IL2CPP/AOT, iOS/Android behavior, timeouts or device vali
 ## TLS
 
 - `SslStream` is the primary provider. Strict validation: only `SslPolicyErrors.None` is accepted.
-  `SslProtocols.None` lets the OS negotiate; TLS < 1.2 is rejected after the handshake. ALPN
+  On .NET (the experimental CoreCLR backend of Unity 6.7) it offers TLS 1.2 and 1.3 by name
+  (`SslStreamTlsProvider.HandshakeProtocols`, #1996); on Mono and IL2CPP `SslProtocols.None` leaves the choice to
+  UnityTls. TLS < 1.2 is rejected after the handshake everywhere. On CoreCLR under Linux the named versions
+  replace the `MinProtocol`/`MaxProtocol` range of `openssl.cnf` (.NET sources). Run on .NET 8 on Linux only, not
+  on Windows, macOS or Unity 6.7. ALPN
   options (`SslClientAuthenticationOptions`, `SslApplicationProtocol`) are built and passed by
   direct calls, no reflection (#303); if building them fails (missing AOT code or stripped
   metadata), an offer containing `http/1.1` falls back to the 4-argument overload with
@@ -20,8 +24,8 @@ Load for TLS, sockets, IL2CPP/AOT, iOS/Android behavior, timeouts or device vali
   verifiers are not device-validated yet (#33, #239, #447). The verifier runs on its own thread, never on a
   pool thread (`PlatformVerifierThread`, #923). Windows evaluates a chain with cached data first; only when no
   trusted root is found, a second pass lets it download a missing root of its root program (#938). At most 3 run
-  at once, below the limit of 4 abandoned calls. Not checked on Windows, nor whether a hung download delays the
-  other crypt32 calls.
+  at once (another waits up to 3 s, then the chain stays rejected), below the limit of 4 abandoned calls. Not
+  checked on Windows, nor whether a hung download delays the other crypt32 calls.
 - TLS fallback rule (#34, #110): Auto mode picks the TLS provider before the handshake and never
   picks one without full certificate chain validation; a failed handshake (certificate,
   authentication, network or platform capability) propagates to the caller with no runtime

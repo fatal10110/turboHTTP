@@ -39,6 +39,10 @@ in `tooling.md`.
   that an earlier test never disposed, so a collection between two reads fails a correct test (#1988). Call
   `PoolLeakCheck.DrainFinalizers()` in `[SetUp]` or before the first read, or derive from
   `PoolLeakCheckedFixture` (`check_repo.py poolbaseline`).
+- A test that verifies an unknown root against the platform trust store holds every place for a Windows root
+  download with `NoWindowsRootDownloads` (`Tests/Runtime/Transport/Tls/`), so it stays off the network on
+  Windows (#938). There each such verification waits the 3 s of `RootDownloadWait` before it rejects; this has
+  not been run on Windows.
 - In a partial class, a static field built from another static field stands below it in the same file. The
   order across files is the compiler's file order, which differs between Unity 2022.3 and 6.7 (#1996).
 - The linker of Unity 6.7 removes `[Preserve]` and `[AlwaysLinkAssembly]` themselves from an IL2CPP player
