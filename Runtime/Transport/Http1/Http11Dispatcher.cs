@@ -59,7 +59,7 @@ namespace TurboHTTP.Transport.Http1
         /// <paramref name="handler"/> (<see cref="ReachedHandler"/>); a proxy-challenge result only for a
         /// Basic 407 consumed under <paramref name="interceptBasicProxyChallenge"/>.
         /// </summary>
-        internal async Task<LeaseDispatchResult> DispatchHttp11WithStaleRetryAsync(
+        internal Task<LeaseDispatchResult> DispatchHttp11WithStaleRetryAsync(
             Http11RetryRoute route,
             ConnectionLease lease,
             UHttpRequest request,
@@ -67,24 +67,130 @@ namespace TurboHTTP.Transport.Http1
             RequestContext context,
             RequestDeadline deadline,
             CancellationToken callerToken,
-            bool interceptBasicProxyChallenge = false)
+            bool interceptBasicProxyChallenge = false) =>
+            DispatchOnLeaseAsync(
+                route, lease, request, handler, context, deadline, callerToken, interceptBasicProxyChallenge,
+                isRetry: false);
+
+        /// <summary>
+        /// One attempt on <paramref name="lease"/>, which it owns, and, unless it <paramref name="isRetry"/>, the
+        /// repeat after it.
+        /// </summary>
+        /// <remarks>
+        /// The one async frame of the HTTP/1.1 dispatch of a request that reuses a connection (#120): it awaits the
+        /// first response byte itself, between the steps of <see cref="Http11Exchange"/>. A local that lives across
+        /// an await costs every request its size, so the token and the exchange options are taken again where needed.
+        /// </remarks>
+        private async Task<LeaseDispatchResult> DispatchOnLeaseAsync(
+            Http11RetryRoute route,
+            ConnectionLease lease,
+            UHttpRequest request,
+            IHttpHandler handler,
+            RequestContext context,
+            RequestDeadline deadline,
+            CancellationToken callerToken,
+            bool interceptBasicProxyChallenge,
+            bool isRetry)
         {
             var writeState = new Http11RequestWriteState();
             var failure = Http11AttemptFailure.Rethrow;
             try
             {
-                var result = await DispatchOnLeaseAsync(
-                        lease,
-                        request,
-                        route.Hop,
-                        handler,
-                        context,
-                        writeState,
-                        deadline,
-                        callerToken,
-                        interceptBasicProxyChallenge,
-                        _staleRetryPolicy.GetFirstByteTimeout(lease.Connection.IsReused, request))
-                    .ConfigureAwait(false);
+                // A per-response reader over the connection.
+                var reader = new BufferedStreamReader(lease.Connection.Stream);
+                ParsedResponseHead parsedHead;
+                using (reader.CloseOnCancel(lease.Connection, deadline.Token))
+                {
+                    try
+                    {
+                        parsedHead = await Http11Exchange.SendRequestAsync(
+                                lease.Connection.Stream,
+                                reader,
+                                request,
+                                CreateExchangeOptions(route, lease, request, deadline, isRetry),
+                                context,
+                                writeState,
+                                deadline.Token)
+                            .ConfigureAwait(false);
+                        if (parsedHead == null)
+                        {
+                            Exception waitFailure;
+                            try
+                            {
+                                await Http11Exchange.WaitForFirstByteAsync(
+                                        reader,
+                                        CreateExchangeOptions(route, lease, request, deadline, isRetry),
+                                        writeState,
+                                        deadline.Token)
+                                    .ConfigureAwait(false);
+                                waitFailure = null;
+                            }
+                            catch (Exception ex)
+                            {
+                                waitFailure = ex;
+                            }
+
+                            parsedHead = await Http11Exchange.ReadHeadAsync(
+                                    lease.Connection.Stream,
+                                    reader,
+                                    request,
+                                    CreateExchangeOptions(route, lease, request, deadline, isRetry),
+                                    context,
+                                    writeState,
+                                    waitFailure,
+                                    deadline.Token)
+                                .ConfigureAwait(false);
+                        }
+                    }
+                    // An expired first-byte bound cancels the token too, but it is a silent connection, not a cancellation.
+                    catch (Exception ex) when (
+                        ConnectionCancellation.IsFailureFromCancellation(ex, deadline.Token) && !deadline.FirstByteExpired)
+                    {
+                        throw new OperationCanceledException(
+                            "HTTP/1.1 response header read was cancelled.", ex, deadline.Token);
+                    }
+                }
+
+                // Disposing the registration waits for a running callback; if the token fired after
+                // the head was parsed, the connection may already be gone, so it must not reach the
+                // body source or the pool.
+                if (deadline.Token.IsCancellationRequested)
+                {
+                    parsedHead.Dispose();
+                    deadline.Token.ThrowIfCancellationRequested();
+                }
+
+                LeaseDispatchResult result;
+                using (parsedHead)
+                {
+                    SettleKeepAlive(parsedHead, request);
+
+                    if (ShouldRetryWithoutExpectation(parsedHead, request, writeState))
+                    {
+                        // RFC 9110 Section 10.1.1 (#214): the 417 never reaches the handler. The head and its
+                        // unread body go with this lease, which is destroyed (KeepAlive is false, the
+                        // body was never sent); RawSocketTransport.DispatchAsync repeats the request without Expect.
+                        throw new ExpectationFailedRetrySignal();
+                    }
+
+                    if (interceptBasicProxyChallenge && ProxyConnector.IsBasicProxyChallenge(parsedHead))
+                    {
+                        // The 407 never reaches the handler: the caller retries once with Basic (#236).
+                        result = await ConsumeProxyChallengeAsync(parsedHead, lease, context, deadline.Token)
+                            .ConfigureAwait(false);
+                    }
+                    else
+                    {
+                        await DeliverResponseAsync(
+                                parsedHead, lease, request, handler, context, deadline.Token, callerToken)
+                            .ConfigureAwait(false);
+                        context.RecordEvent("TransportComplete");
+                        result = parsedHead.StatusCode == 407
+                            ? LeaseDispatchResult.ProxyAuthenticationRequiredDelivered
+                            : LeaseDispatchResult.ResponseDelivered;
+                    }
+                }
+
                 var completedLease = lease;
                 lease = null;
                 return CompleteLeaseDispatch(completedLease, result);
@@ -94,6 +200,7 @@ namespace TurboHTTP.Transport.Http1
             // earlier one threw (#320). The policy classifies the failure once, here, and the retry runs
             // after the try statement, outside every clause.
             catch (Exception ex) when (
+                !isRetry &&
                 (failure = _staleRetryPolicy.ClassifyAttemptFailure(
                     ex,
                     lease != null && lease.Connection.IsReused,
@@ -167,20 +274,17 @@ namespace TurboHTTP.Transport.Http1
 
                 // Not armed (#821) and not retried again. The request is replayable (the filter of
                 // the first attempt retries nothing else), so no committed non-replayable body can fail here.
-                var retryResult = await DispatchOnLeaseAsync(
-                        freshLease,
+                return await DispatchOnLeaseAsync(
+                        route,
+                        OwnedReference.Take(ref freshLease),
                         request,
-                        route.Hop,
                         handler,
                         context,
-                        new Http11RequestWriteState(),
                         deadline,
                         callerToken,
-                        interceptBasicProxyChallenge)
+                        interceptBasicProxyChallenge,
+                        isRetry: true)
                     .ConfigureAwait(false);
-                var completedFreshLease = freshLease;
-                freshLease = null;
-                return CompleteLeaseDispatch(completedFreshLease, retryResult);
             }
             finally
             {
@@ -189,7 +293,7 @@ namespace TurboHTTP.Transport.Http1
         }
 
         /// <summary>
-        /// Settles the lease after <see cref="DispatchOnLeaseAsync"/> returned and returns
+        /// Settles the lease of a finished attempt and returns
         /// <paramref name="result"/>: a delivered response leaves the lease to its body source; a
         /// consumed proxy challenge pools or destroys it.
         /// </summary>
@@ -216,46 +320,9 @@ namespace TurboHTTP.Transport.Http1
             result == LeaseDispatchResult.ResponseDelivered ||
             result == LeaseDispatchResult.ProxyAuthenticationRequiredDelivered;
 
-        private async Task<LeaseDispatchResult> DispatchOnLeaseAsync(
-            ConnectionLease lease,
-            UHttpRequest request,
-            ProxyHop hop,
-            IHttpHandler handler,
-            RequestContext context,
-            Http11RequestWriteState requestWriteState,
-            RequestDeadline deadline,
-            CancellationToken callerToken,
-            bool interceptBasicProxyChallenge = false,
-            TimeSpan firstByteTimeout = default)
+        /// <summary>Two cases in which the connection is not used again whatever the response says.</summary>
+        private static void SettleKeepAlive(ParsedResponseHead head, UHttpRequest request)
         {
-            var ct = deadline.Token;
-            ParsedResponseHead parsedHead;
-            using (ConnectionCancellation.RegisterDisposeOnCancel(lease.Connection, ct))
-            {
-                try
-                {
-                    parsedHead = await SendOnLeaseAsync(lease, request, hop, context, requestWriteState, deadline, firstByteTimeout)
-                        .ConfigureAwait(false);
-                }
-                // An expired first-byte bound cancels ct too, but it is a silent connection, not a cancellation.
-                catch (Exception ex) when (
-                    ConnectionCancellation.IsFailureFromCancellation(ex, ct) && !deadline.FirstByteExpired)
-                {
-                    throw new OperationCanceledException("HTTP/1.1 response header read was cancelled.", ex, ct);
-                }
-            }
-
-            // Disposing the registration waits for a running callback; if the token fired after
-            // the head was parsed, the connection may already be gone, so it must not reach the
-            // body source or the pool.
-            if (ct.IsCancellationRequested)
-            {
-                parsedHead.Dispose();
-                ct.ThrowIfCancellationRequested();
-            }
-
-            using var head = parsedHead;
-
             // RFC 9112 Section 9.6: a client that sent "close" sends no further request on this
             // connection, whatever the response says, so it never reaches the pool (#672).
             if (RequestAsksToCloseConnection(request))
@@ -266,21 +333,21 @@ namespace TurboHTTP.Transport.Http1
             // declined, so its connection never carries a later chunked request (#627).
             if (head.IsHttp10)
                 head.KeepAlive = false;
+        }
 
-            if (ShouldRetryWithoutExpectation(head, request, requestWriteState))
-            {
-                // RFC 9110 Section 10.1.1 (#214): the 417 never reaches the handler. The head and its
-                // unread body go with this lease, which the caller destroys (KeepAlive is false, the
-                // body was never sent); RawSocketTransport.DispatchAsync repeats the request without Expect.
-                throw new ExpectationFailedRetrySignal();
-            }
-
-            if (interceptBasicProxyChallenge && ProxyConnector.IsBasicProxyChallenge(head))
-            {
-                // The 407 never reaches the handler: the caller retries once with Basic (#236).
-                return await ConsumeProxyChallengeAsync(head, lease, context, ct).ConfigureAwait(false);
-            }
-
+        /// <summary>
+        /// Hands the response to <paramref name="handler"/>. From here the body source holds
+        /// <paramref name="lease"/>, possibly past this dispatch.
+        /// </summary>
+        private Task DeliverResponseAsync(
+            ParsedResponseHead head,
+            ConnectionLease lease,
+            UHttpRequest request,
+            IHttpHandler handler,
+            RequestContext context,
+            CancellationToken ct,
+            CancellationToken callerToken)
+        {
             // A streamed body outlives the request timeout; its reads are bounded only by the consumer's
             // token and, when set, the idle-read timeout (#1227).
             bool streamingResponse = context.GetState(
@@ -294,30 +361,22 @@ namespace TurboHTTP.Transport.Http1
             var linkedCallerToken = context.GetState(TransportBehaviorFlags.StreamingResponseRequested, true)
                 ? CancellationToken.None
                 : callerToken;
-            var proxyAuthenticationRequired = head.StatusCode == 407;
 
-            // From here the body source holds the lease, possibly past this dispatch. An owned pool closes
-            // it in Dispose; on a shared pool this transport's Dispose has to (#663).
+            // An owned pool closes the lease in Dispose; on a shared pool this transport's Dispose has to (#663).
             if (!_ownsPool)
                 lease.CloseWhenCancelled(_lifetimeToken);
 
-            await EmitParsedResponseHeadAsync(
-                    head,
-                    lease,
-                    handler,
-                    context,
-                    transportBodyReadToken,
-                    context.GetEffectiveTimeout(request),
-                    _streamingOptions,
-                    _lifetimeToken,
-                    streamingResponse ? _streamingOptions.StreamingResponseIdleTimeoutMs : 0,
-                    linkedCallerToken)
-                .ConfigureAwait(false);
-
-            context.RecordEvent("TransportComplete");
-            return proxyAuthenticationRequired
-                ? LeaseDispatchResult.ProxyAuthenticationRequiredDelivered
-                : LeaseDispatchResult.ResponseDelivered;
+            return EmitParsedResponseHeadAsync(
+                head,
+                lease,
+                handler,
+                context,
+                transportBodyReadToken,
+                context.GetEffectiveTimeout(request),
+                _streamingOptions,
+                _lifetimeToken,
+                streamingResponse ? _streamingOptions.StreamingResponseIdleTimeoutMs : 0,
+                linkedCallerToken);
         }
 
         /// <summary>
@@ -375,43 +434,35 @@ namespace TurboHTTP.Transport.Http1
         }
 
         /// <summary>
-        /// One HTTP/1.1 exchange on <paramref name="lease"/> (<see cref="Http11Exchange"/>): a per-response
-        /// reader over the connection, the transport's streaming options, the first-byte watchdog of a
-        /// reused connection, and <see cref="AbortLeaseConnection"/> to end a read the exchange abandons.
+        /// The options of the exchange on <paramref name="lease"/> (<see cref="Http11Exchange"/>), the same for each of
+        /// its steps: the transport's streaming options, the first-byte watchdog of a reused connection, and
+        /// <see cref="AbortLeaseConnection"/> to end a read the exchange abandons.
         /// </summary>
-        private Task<ParsedResponseHead> SendOnLeaseAsync(
+        private Http11ExchangeOptions CreateExchangeOptions(
+            in Http11RetryRoute route,
             ConnectionLease lease,
             UHttpRequest request,
-            ProxyHop hop,
-            RequestContext context,
-            Http11RequestWriteState requestWriteState,
             RequestDeadline deadline,
-            TimeSpan firstByteTimeout = default)
+            bool isRetry)
         {
-            var stream = lease.Connection.Stream;
             // The body writer checks the socket for an early final response (#1164): a peek on plaintext,
             // one head read through the reader on TLS (#1470), where the socket holds ciphertext.
-            return Http11Exchange.SendAsync(
-                stream,
-                new BufferedStreamReader(stream),
-                request,
-                new Http11ExchangeOptions(
-                    _streamingOptions,
-                    firstByteTimeout,
-                    AbortLeaseConnection,
-                    lease,
-                    lease.Connection.Socket,
-                    earlyResponseOverTls: lease.Connection.IsSecure,
-                    hop,
-                    deadline),
-                context,
-                requestWriteState,
-                deadline.Token);
+            return new Http11ExchangeOptions(
+                _streamingOptions,
+                isRetry
+                    ? Timeout.InfiniteTimeSpan
+                    : _staleRetryPolicy.GetFirstByteTimeout(lease.Connection.IsReused, request),
+                AbortLeaseConnection,
+                lease,
+                lease.Connection.Socket,
+                earlyResponseOverTls: lease.Connection.IsSecure,
+                route.Hop,
+                deadline);
         }
 
         /// <summary>
         /// Ends a read the exchange gave up on (the first-byte watchdog, a cancelled expect-continue
-        /// wait): shuts the socket down, as <see cref="ConnectionCancellation.RegisterDisposeOnCancel"/> does, because Mono and
+        /// wait): shuts the socket down, as <see cref="ConnectionCancellation.Close"/> does, because Mono and
         /// IL2CPP ignore a read token once the read is pending, and disposes the lease, which closes the
         /// connection and gives the per-host permit back. Idempotent.
         /// </summary>

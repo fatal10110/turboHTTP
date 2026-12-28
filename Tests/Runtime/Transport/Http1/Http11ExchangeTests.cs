@@ -322,7 +322,7 @@ namespace TurboHTTP.Tests.Transport.Http1
                 useAbortCallback ? static state => ((ScriptedDuplexStream)state).AbortFromCallback(state) : null,
                 useAbortCallback ? stream : null,
                 deadline: deadline);
-            return await Http11Exchange.SendAsync(
+            return await Http11ExchangeRunner.SendAsync(
                 stream,
                 new BufferedStreamReader(stream),
                 request,

@@ -456,13 +456,20 @@ namespace TurboHTTP.Tools.Fuzz
         }
 
         /// <summary>
-        /// permessage-deflate inflate alone, several messages on one negotiated extension (each one
-        /// inflated on a fresh context, server_no_context_takeover). Input: repeated [u16 BE length][payload];
+        /// permessage-deflate inflate alone, several messages on one negotiated extension. Every input runs
+        /// twice: each message on a fresh context (server_no_context_takeover, DeflateStream), then all on
+        /// one kept window (context takeover, ContextTakeoverInflater). Input: repeated [u16 BE length][payload];
         /// each payload is a compressed message body (RSV1 set, the 00 00 ff ff tail stripped).
         /// </summary>
         private static void WsInflate(byte[] data)
         {
-            using var deflate = NegotiatedDeflate();
+            InflateMessages(data, keepWindow: false);
+            InflateMessages(data, keepWindow: true);
+        }
+
+        private static void InflateMessages(byte[] data, bool keepWindow)
+        {
+            using var deflate = NegotiatedDeflate(keepWindow);
             int pos = 0;
             try
             {
@@ -487,20 +494,29 @@ namespace TurboHTTP.Tools.Fuzz
             }
             catch (WebSocketException ex)
             {
+                // TransformInbound wraps whatever the inflater throws. The managed one rejects bad data with
+                // InvalidDataException only, so an index, overflow or argument fault inside is a defect.
+                if (keepWindow && ex.InnerException != null && ex.InnerException is not InvalidDataException)
+                    throw new FuzzFindingException("the kept-window inflater failed with an undocumented exception", ex);
+
                 Expected(ex);
             }
         }
 
-        private static PerMessageDeflateExtension NegotiatedDeflate()
+        private static PerMessageDeflateExtension NegotiatedDeflate(bool keepWindow = false)
         {
-            // Inbound context takeover is not implemented, so the client only accepts a server that
-            // resets its context per message (PerMessageDeflateExtension.AcceptNegotiation).
-            var deflate = new PerMessageDeflateExtension(null, WsMaxMessageSize);
-            if (!deflate.AcceptNegotiation(new WebSocketExtensionParameters(
-                    "permessage-deflate", new Dictionary<string, string> { ["server_no_context_takeover"] = null })))
+            // The default options offer server_no_context_takeover and need it in the response. Without it in
+            // both, messages may refer back to earlier ones (RFC 7692 Section 7.1.1.1).
+            var options = keepWindow ? new PerMessageDeflateOptions(serverNoContextTakeover: false) : null;
+            var response = new Dictionary<string, string>();
+            if (!keepWindow)
+                response["server_no_context_takeover"] = null;
+
+            var deflate = new PerMessageDeflateExtension(options, WsMaxMessageSize);
+            if (!deflate.AcceptNegotiation(new WebSocketExtensionParameters("permessage-deflate", response)))
             {
                 deflate.Dispose();
-                throw new FuzzFindingException("permessage-deflate rejected an empty server response");
+                throw new FuzzFindingException("permessage-deflate rejected a valid server response");
             }
 
             return deflate;

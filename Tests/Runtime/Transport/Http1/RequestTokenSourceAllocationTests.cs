@@ -74,7 +74,7 @@ namespace TurboHTTP.Tests.Transport.Http1
             stream.Enqueue("HTTP/1.1 204 No Content\r\n\r\n");
             using var request = new UHttpRequest(HttpMethod.GET, new Uri("http://example.test/"));
             using var deadline = new RequestDeadline(RequestTimeout, caller, CancellationToken.None);
-            var exchange = Http11Exchange.SendAsync(
+            var exchange = Http11ExchangeRunner.SendAsync(
                 stream,
                 new BufferedStreamReader(stream),
                 request,

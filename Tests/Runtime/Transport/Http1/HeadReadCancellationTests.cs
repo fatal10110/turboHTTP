@@ -31,7 +31,7 @@ namespace TurboHTTP.Tests.Transport.Http1
             {
                 var stream = new StuckReadStream();
                 using var cts = new CancellationTokenSource();
-                var parse = Http11ResponseParser.ParseHeadAsync(stream, HttpMethod.GET, cts.Token);
+                var parse = Http11ResponseParser.ParseHeadAsync(stream, HttpMethod.GET, cts.Token).AsTask();
 
                 await stream.ReadPending.ConfigureAwait(false);
                 cts.Cancel();
@@ -54,7 +54,7 @@ namespace TurboHTTP.Tests.Transport.Http1
                 var stream = new StuckReadStream();
                 using var cts = new CancellationTokenSource();
                 var reader = new BufferedStreamReader(stream);
-                var wait = reader.EnsureBufferedAsync(cts.Token);
+                var wait = reader.EnsureBufferedAsync(cts.Token).AsTask();
 
                 await stream.ReadPending.ConfigureAwait(false);
                 cts.Cancel();
@@ -122,7 +122,7 @@ namespace TurboHTTP.Tests.Transport.Http1
             {
                 var stream = new StuckReadStream();
                 using var cts = new CancellationTokenSource();
-                var parse = Http11ResponseParser.ParseHeadAsync(stream, HttpMethod.GET, cts.Token);
+                var parse = Http11ResponseParser.ParseHeadAsync(stream, HttpMethod.GET, cts.Token).AsTask();
 
                 await stream.ReadPending.ConfigureAwait(false);
                 stream.EndRead("HTTP/1.1 204 No Content\r\n\r\n");
@@ -139,7 +139,7 @@ namespace TurboHTTP.Tests.Transport.Http1
             var stream = new StuckReadStream();
             using var cts = new CancellationTokenSource();
             var reader = new BufferedStreamReader(stream);
-            var wait = reader.EnsureBufferedAsync(cts.Token);
+            var wait = reader.EnsureBufferedAsync(cts.Token).AsTask();
 
             cts.Cancel();
             Exception failure = null;
