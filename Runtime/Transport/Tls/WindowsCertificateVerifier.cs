@@ -18,7 +18,9 @@ namespace TurboHTTP.Transport.Tls
     /// pass lets Windows download a missing root of its own root program (#938). The caller stops
     /// waiting at <see cref="PlatformVerifierLimits.Timeout"/>, but nothing cancels the download, and
     /// Microsoft documents <c>dwUrlRetrievalTimeout</c> of this call for revocation only. So
-    /// <see cref="MaxRootDownloads"/> keeps downloads that hang from rejecting other hosts.</para>
+    /// <see cref="MaxRootDownloads"/> keeps downloads that hang below the limit of abandoned calls,
+    /// which rejects every host. Whether a hung download delays other calls inside crypt32 is not
+    /// documented and was not checked.</para>
     /// <para>Test anchors (loopback fixtures only) run through a private chain engine whose
     /// exclusive root store holds exactly those anchors, without the second pass; production
     /// registers none.</para>
@@ -65,8 +67,9 @@ namespace TurboHTTP.Transport.Tls
         internal const int MaxRootDownloads = 3;
 
         /// <summary>
-        /// Longest wait for a free second pass, so that parallel first requests to one host all get the
-        /// root. Well under <see cref="PlatformVerifierLimits.Timeout"/>: a waiting call always returns.
+        /// Longest wait for a free second pass, for parallel first requests to a host whose root is
+        /// missing. When it ends without a place the chain is rejected, also if the root arrives later.
+        /// Well under <see cref="PlatformVerifierLimits.Timeout"/>: a waiting call always returns.
         /// </summary>
         internal static readonly TimeSpan RootDownloadWait = TimeSpan.FromSeconds(3);
 
