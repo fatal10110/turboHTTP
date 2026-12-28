@@ -72,6 +72,34 @@ namespace TurboHTTP.WebSocket
     }
 
     /// <summary>
+    /// The LZ77 window one direction of a connection keeps between messages with context takeover (RFC 7692 section
+    /// 7.2): the last 32768 bytes of the messages transformed so far. Not thread-safe.
+    /// </summary>
+    internal sealed class DeflateHistory
+    {
+        private readonly byte[] _bytes = new byte[SyncFlushDeflater.MaxDistance];
+        private int _length;
+
+        /// <summary>The kept bytes, oldest first; valid until the next <see cref="Append"/>.</summary>
+        public ReadOnlySpan<byte> Bytes => new ReadOnlySpan<byte>(_bytes, 0, _length);
+
+        /// <summary>Adds a message's plain bytes and forgets those that are now too far back.</summary>
+        public void Append(ReadOnlySpan<byte> message)
+        {
+            if (message.Length >= _bytes.Length)
+                message = message.Slice(message.Length - _bytes.Length);
+
+            int kept = Math.Min(_length, _bytes.Length - message.Length);
+            Buffer.BlockCopy(_bytes, _length - kept, _bytes, 0, kept);
+            message.CopyTo(new Span<byte>(_bytes, kept, message.Length));
+            _length = kept + message.Length;
+        }
+
+        /// <summary>Forgets every message.</summary>
+        public void Clear() => _length = 0;
+    }
+
+    /// <summary>
     /// The output of one message's inflater or deflater: a growing <see cref="ByteArrayPool"/> array that becomes the
     /// message's owner without a copy (<see cref="DetachAsOwner"/>).
     /// </summary>
@@ -108,6 +136,28 @@ namespace TurboHTTP.WebSocket
         /// <summary>The part of the current array not written yet: empty when it is full or at the maximum length.</summary>
         public ArraySegment<byte> FreeSpace =>
             new ArraySegment<byte>(_array, _length, Math.Min(_array.Length, _maxLength) - _length);
+
+        /// <summary>Bytes the message may still grow by.</summary>
+        public int Remaining => _maxLength - _length;
+
+        /// <summary>The current message so far; valid until the next write.</summary>
+        public ReadOnlySpan<byte> WrittenSpan => new ReadOnlySpan<byte>(_array, 0, _length);
+
+        /// <summary>
+        /// Adds <paramref name="count"/> bytes, each a copy of the one <paramref name="distance"/> (1 to
+        /// <see cref="WrittenLength"/>) before it: a DEFLATE match, whose source may overlap what it writes.
+        /// </summary>
+        public void Repeat(int distance, int count)
+        {
+            if (count > FreeSpace.Count)
+                Grow(count);
+
+            byte[] array = _array;
+            int end = _length + count;
+            for (int i = _length; i < end; i++)
+                array[i] = array[i - distance];
+            _length = end;
+        }
 
         /// <summary>Adds the <paramref name="count"/> bytes the caller put at the start of <see cref="FreeSpace"/>.</summary>
         public void Advance(int count)
@@ -172,9 +222,13 @@ namespace TurboHTTP.WebSocket
 
         public override void WriteByte(byte value)
         {
-            Span<byte> one = stackalloc byte[1];
-            one[0] = value;
-            Write(one);
+            if (_dropWrites)
+                return;
+
+            if (_length == _array.Length || _length == _maxLength)
+                Grow(1);
+
+            _array[_length++] = value;
         }
 
         private void Grow(int count)

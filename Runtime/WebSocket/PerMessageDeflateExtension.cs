@@ -10,9 +10,9 @@ using TurboHTTP.Core.Internal;
 namespace TurboHTTP.WebSocket
 {
     /// <summary>
-    /// RFC 7692 permessage-deflate extension. Inbound messages are inflated with a fresh inflater each
-    /// (the offer always asks for <c>server_no_context_takeover</c>); outbound messages end at a sync flush,
-    /// so a server may keep its inflater across messages unless <c>client_no_context_takeover</c> is agreed.
+    /// RFC 7692 permessage-deflate extension. By default every message is compressed on its own in both
+    /// directions. <see cref="PerMessageDeflateOptions"/> can allow context takeover per direction; the extension then
+    /// keeps that direction's window until the connection closes.
     /// </summary>
     /// <remarks>Experimental (Phase 18a advanced WebSocket feature): not yet device-verified on IL2CPP (#104).</remarks>
     public sealed class PerMessageDeflateExtension : IWebSocketLimitAwareExtension
@@ -35,6 +35,16 @@ namespace TurboHTTP.WebSocket
         private bool _disposed;
         private bool _isNegotiated;
         private bool _clientNoContextTakeover;
+        // Context takeover, agreed per direction (RFC 7692 section 7.1.1); written only by AcceptNegotiation.
+        private bool _keepsOutboundWindow;
+        private bool _keepsInboundWindow;
+
+        // The kept windows, created with the first message that needs them. Each belongs to its direction like the
+        // adapters below, and this extension is their only owner: Reset and Dispose drop them.
+        private SyncFlushDeflater.Window _outboundWindow;
+        private ContextTakeoverInflater _inboundInflater;
+        // The server's window went on past a message this side could not decode, so no later one can be trusted.
+        private bool _inboundWindowLost;
 
         // Adapters around each message's own DeflateStream, reused so a message does not allocate them again. They hold
         // a payload or an array only while one message is transformed, so nothing passes from one message to the next.
@@ -51,6 +61,9 @@ namespace TurboHTTP.WebSocket
         /// <see cref="SyncFlushDeflater"/>, as on runtimes whose DeflateStream cannot sync-flush.
         /// </summary>
         internal bool ForceSyncFlushDeflater { get; set; }
+
+        /// <summary>For tests: true while a window is kept for context takeover.</summary>
+        internal bool HoldsWindow => _outboundWindow != null || _inboundInflater != null;
 
         /// <summary>Creates the RFC 7692 permessage-deflate extension (experimental). <paramref name="maxMessageSize"/> bounds each decompressed inbound message; a connection with a smaller MaxMessageSize lowers it to that.</summary>
         public PerMessageDeflateExtension(
@@ -120,9 +133,9 @@ namespace TurboHTTP.WebSocket
 
             var parameters = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
-            // The inbound inflater is created per message, so server context takeover cannot be
-            // honoured: always ask for server_no_context_takeover (RFC 7692 section 7.1.1.1, #82).
-            parameters["server_no_context_takeover"] = null;
+            // Without this parameter the server may refer back into earlier messages (RFC 7692 section 7.1.1.1).
+            if (_options.ServerNoContextTakeover)
+                parameters["server_no_context_takeover"] = null;
 
             if (_options.ClientNoContextTakeover)
                 parameters["client_no_context_takeover"] = null;
@@ -182,9 +195,8 @@ namespace TurboHTTP.WebSocket
                 }
             }
 
-            // Inbound context takeover is not implemented (a fresh inflater per message), so the server
-            // must agree to reset its context after every message (RFC 7692 section 7.1.1.1).
-            if (!serverNoContextTakeover)
+            // A server that accepts an offer with the parameter answers with it (RFC 7692 section 7.1.1.1).
+            if (_options.ServerNoContextTakeover && !serverNoContextTakeover)
                 return false;
 
             // Any window up to 15 bits inflates with the 15-bit inflater; only a value above the offer
@@ -193,6 +205,13 @@ namespace TurboHTTP.WebSocket
                 return false;
 
             _clientNoContextTakeover = clientNoContextTakeover;
+            _keepsInboundWindow = !serverNoContextTakeover;
+
+            // An offer with client_no_context_takeover said this client keeps no window, whatever the response
+            // (RFC 7692 section 7.1.1.2). Stored blocks (level 0) refer to nothing, so they need none.
+            _keepsOutboundWindow = !clientNoContextTakeover
+                && !_options.ClientNoContextTakeover
+                && MapCompressionLevel(_options.CompressionLevel) != CompressionLevel.NoCompression;
             _isNegotiated = true;
             return true;
         }
@@ -219,21 +238,27 @@ namespace TurboHTTP.WebSocket
             // Without client_no_context_takeover in the agreed parameters the server may inflate all
             // messages with one retained stream (RFC 7692 section 7.2.2), which cannot continue past a
             // final block. Where DeflateStream.Flush cannot end a message without one (Unity Mono, #270),
-            // the managed encoder writes it, ending at a sync flush (RFC 7692 section 7.2.1).
+            // the managed encoder writes it, ending at a sync flush (RFC 7692 section 7.2.1). With context
+            // takeover it always does: a kept DeflateStream would be stuck on those runtimes.
             bool finalBlockAllowed = _clientNoContextTakeover;
-            bool useSyncFlushDeflater = !finalBlockAllowed
-                && (ForceSyncFlushDeflater || Volatile.Read(ref s_flushIsNotSyncFlush) != 0);
+            bool useSyncFlushDeflater = _keepsOutboundWindow || (!finalBlockAllowed
+                && (ForceSyncFlushDeflater || Volatile.Read(ref s_flushIsNotSyncFlush) != 0));
 
+            bool compressed = false;
             try
             {
+                if (_keepsOutboundWindow && _outboundWindow == null)
+                    _outboundWindow = new SyncFlushDeflater.Window();
+
                 IMemoryOwner<byte> compressedOwner = useSyncFlushDeflater
                     ? null
                     : Compress(payload, finalBlockAllowed);
 
                 // Compress returns null only when this message would need a final block.
                 if (compressedOwner == null)
-                    compressedOwner = SyncFlushDeflater.Compress(payload.Span, _options.CompressionLevel);
+                    compressedOwner = SyncFlushDeflater.Compress(payload.Span, _options.CompressionLevel, _outboundWindow);
 
+                compressed = true;
                 rsvBits = RsvBitMask;
                 return compressedOwner;
             }
@@ -248,6 +273,21 @@ namespace TurboHTTP.WebSocket
                     "Failed to compress outgoing message payload.",
                     ex);
             }
+            finally
+            {
+                if (!compressed)
+                    DropOutboundWindow();
+            }
+        }
+
+        /// <summary>
+        /// Forgets the outbound window, so the next message refers to nothing before it, which every server can decode.
+        /// The connection calls it, under its message lock, for a message that was transformed but not sent: the
+        /// server never saw those bytes, and a later reference to them would decode to something else.
+        /// </summary>
+        internal void DropOutboundWindow()
+        {
+            _outboundWindow = null;
         }
 
         /// <inheritdoc />
@@ -269,7 +309,7 @@ namespace TurboHTTP.WebSocket
 
             try
             {
-                return Decompress(payload);
+                return _keepsInboundWindow ? DecompressWithWindow(payload) : Decompress(payload);
             }
             catch (WebSocketException)
             {
@@ -286,17 +326,23 @@ namespace TurboHTTP.WebSocket
         }
 
         /// <inheritdoc />
-        /// <remarks>No message data is kept between messages, so there is nothing to clear.</remarks>
+        /// <remarks>Drops the windows kept for context takeover; nothing else is kept between messages.</remarks>
         public void Reset()
         {
-            // No message data is retained between messages: each outbound message gets a fresh encoder (its
-            // matches never reach into earlier messages) and each inbound message a fresh inflater.
+            DropWindows();
         }
 
         /// <inheritdoc />
         public void Dispose()
         {
             _disposed = true;
+            DropWindows();
+        }
+
+        private void DropWindows()
+        {
+            DropOutboundWindow();
+            _inboundInflater = null;
         }
 
         private IMemoryOwner<byte> Compress(ReadOnlyMemory<byte> payload, bool finalBlockAllowed)
@@ -358,6 +404,36 @@ namespace TurboHTTP.WebSocket
             finally
             {
                 output.Release();
+            }
+        }
+
+        private IMemoryOwner<byte> DecompressWithWindow(ReadOnlyMemory<byte> payload)
+        {
+            if (_inboundWindowLost)
+            {
+                throw new WebSocketException(
+                    WebSocketError.DecompressionFailed,
+                    "An earlier message failed to decompress, and this one may refer to it.");
+            }
+
+            _inboundWindowLost = true;
+            PooledMessageStream output = _inboundInflated;
+            try
+            {
+                if (_inboundInflater == null)
+                    _inboundInflater = new ContextTakeoverInflater();
+
+                output.Begin(Math.Max(payload.Length, MinInitialCapacity), _maxMessageSize);
+                _inboundInflater.Inflate(payload.Span, output);
+                IMemoryOwner<byte> message = output.DetachAsOwner();
+                _inboundWindowLost = false;
+                return message;
+            }
+            finally
+            {
+                output.Release();
+                if (_inboundWindowLost)
+                    _inboundInflater = null;
             }
         }
 

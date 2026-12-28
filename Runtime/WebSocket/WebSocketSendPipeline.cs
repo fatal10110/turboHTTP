@@ -201,6 +201,7 @@ namespace TurboHTTP.WebSocket
             ReadOnlyMemory<byte> transformedPayload = payload;
             IMemoryOwner<byte> currentOwner = null;
             byte rsvBits = 0;
+            bool sent = false;
 
             try
             {
@@ -240,6 +241,7 @@ namespace TurboHTTP.WebSocket
                 _messageFrames = 0;
                 _messageBytes = 0;
                 await WriteMessageFramesAsync(opcode, transformedPayload, rsvBits, ct).ConfigureAwait(false);
+                sent = true;
 
                 var metrics = _connection.MetricsCollector;
                 if (metrics == null)
@@ -259,6 +261,20 @@ namespace TurboHTTP.WebSocket
             finally
             {
                 currentOwner?.Dispose();
+
+                // A later extension may fail this send and leave the connection open (IWebSocketExtension), after
+                // permessage-deflate already took the message into its window (#1097).
+                if (!sent)
+                    DropCompressionWindow();
+            }
+        }
+
+        private void DropCompressionWindow()
+        {
+            for (int i = 0; i < _connection.ActiveExtensions.Count; i++)
+            {
+                if (_connection.ActiveExtensions[i] is PerMessageDeflateExtension deflate)
+                    deflate.DropOutboundWindow();
             }
         }
 
