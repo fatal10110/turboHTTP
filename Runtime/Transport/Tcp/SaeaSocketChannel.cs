@@ -44,6 +44,13 @@ namespace TurboHTTP.Transport.Tcp
     /// On Windows, where the OS pins the buffer for the operation, the pooled buffer stays in between.
     /// </para>
     /// <para>
+    /// <b>A wait that ends without data (#2013):</b> .NET ends a zero-byte operation on any readiness event of
+    /// the socket, also on a late one whose bytes the previous receive already took. The end of the wait
+    /// therefore proves nothing: the socket is polled, and when it is not readable the receive continues as
+    /// one operation into the pooled buffer, which the OS ends only with bytes, the end of the stream or an
+    /// error. So a receive submits at most two operations, and no thread blocks in the direct receive.
+    /// </para>
+    /// <para>
     /// <b>Cancellation:</b> <see cref="CancellationToken"/> cancellation disposes the channel
     /// (<see cref="Dispose"/>), which fails the pending operation with
     /// <see cref="OperationCanceledException"/> at once, without waiting for an OS completion that
@@ -97,6 +104,7 @@ namespace TurboHTTP.Transport.Tcp
         // The current operation's caller memory. Written by the starter before the operation is submitted, then
         // owned by the thread that ends the OS operation; touched only while that thread holds the source's claim.
         private Memory<byte> _recvTarget;
+        // True while the operation is a zero-byte wait: its bytes are still in the socket, not in _recvBuffer.
         private bool _recvDirect;
         private ReadOnlyMemory<byte> _sendRest;
 
@@ -157,6 +165,12 @@ namespace TurboHTTP.Transport.Tcp
         /// <summary>True once the channel closed its socket and released or gave up its buffers (tests read it, #384).</summary>
         internal bool IsReleased => Volatile.Read(ref _released) != 0;
 
+        /// <summary>
+        /// True while a receive is armed: its OS operation is about to be submitted or in flight, and no
+        /// completion of it arrived yet (tests read it, #2013).
+        /// </summary>
+        internal bool IsReceiveArmed => _recvActive != 0 && _recvCompleting == 0;
+
         // ── Receive ───────────────────────────────────────────────────────────
 
         /// <summary>The array form of <see cref="ReceiveAsync(Memory{byte}, CancellationToken)"/>.</summary>
@@ -190,9 +204,8 @@ namespace TurboHTTP.Transport.Tcp
 
         private void StartReceive(Memory<byte> buffer, CancellationToken ct)
         {
-            // This thread holds the source's claim until Arm: a Dispose before it leaves the failure to us.
-            bool claimed = true;
-            bool isPending;
+            // This thread holds the source's claim until SubmitReceive arms it: a Dispose before that leaves
+            // the failure to us.
             try
             {
                 _observer?.Activated();
@@ -207,21 +220,38 @@ namespace TurboHTTP.Transport.Tcp
                 _recvTarget = buffer;
                 _recvDirect = _shutdownBeforeClose && !buffer.IsEmpty &&
                               MemoryMarshal.TryGetArray((ReadOnlyMemory<byte>)buffer, out _);
+            }
+            catch (Exception ex)
+            {
+                EndReceive(0, ex);
+                return;
+            }
 
-                claimed = false;
+            SubmitReceive(continued: false);
+        }
+
+        /// <summary>
+        /// Submits the current receive's OS operation. The calling thread holds the source's claim and
+        /// <c>_recvActive</c> is set. <paramref name="continued"/>: the caller already waits on this receive.
+        /// </summary>
+        private void SubmitReceive(bool continued)
+        {
+            bool isPending;
+            try
+            {
                 ArmReceive();
 
                 // Direct: zero bytes, so the operation only waits for readable data (or the end).
-                _recvSaea.SetBuffer(_recvBuffer, 0, _recvDirect ? 0 : Math.Min(buffer.Length, _recvBuffer.Length));
+                _recvSaea.SetBuffer(_recvBuffer, 0, _recvDirect ? 0 : Math.Min(_recvTarget.Length, _recvBuffer.Length));
                 isPending = _socket.ReceiveAsync(_recvSaea);
             }
             catch (Exception ex)
             {
-                // Nothing reached the OS.
-                if (claimed || _recvSource.TryClaim())
-                    EndReceive(0, ex);
-                else
+                // Nothing reached the OS. A receive that was already pending ends as any other the dispose finds.
+                if (!_recvSource.TryClaim())
                     ClearReceive();
+                else
+                    EndReceive(0, continued && Volatile.Read(ref _disposed) != 0 ? ChannelDisposed() : ex);
                 return;
             }
 
@@ -243,7 +273,8 @@ namespace TurboHTTP.Transport.Tcp
         }
 
         /// <summary>
-        /// Ends the current receive from its OS result. The bytes move into the caller's memory with
+        /// Ends the current receive from its OS result, or continues it when a zero-byte wait ended although
+        /// the socket is not readable (#2013). The bytes move into the caller's memory with
         /// <c>_recvActive</c> still set, so <see cref="Dispose"/> cannot return <c>_recvBuffer</c> to
         /// the pool or close the socket under it (#847).
         /// </summary>
@@ -257,6 +288,7 @@ namespace TurboHTTP.Transport.Tcp
             }
 
             int count = 0;
+            bool nothingToRead = false;
             Exception failure = FailureOf(reported, SocketErrorNormalizer.CurrentTable);
             if (failure == null)
             {
@@ -265,12 +297,26 @@ namespace TurboHTTP.Transport.Tcp
                     _observer?.BeforeReceiveCopy();
                     // Cancellation wins over a result too (#1526), and moves nothing into the caller's memory.
                     if (!_recvSource.IsCancellationRequested)
-                        count = TakeReceived(bytesTransferred, out failure);
+                    {
+                        // Readable is also true at the end of the stream and after an error, which the receive reports.
+                        nothingToRead = _recvDirect && !_socket.Poll(0, SelectMode.SelectRead);
+                        if (!nothingToRead)
+                            count = TakeReceived(bytesTransferred, out failure);
+                    }
                 }
                 catch (Exception ex)
                 {
                     failure = ex;
                 }
+            }
+
+            if (nothingToRead)
+            {
+                // Not another zero-byte wait: that one could end without data again, and again. The end of this
+                // one is final, so nothing spins or recurses, also when it ends synchronously.
+                _recvDirect = false;
+                SubmitReceive(continued: true);
+                return;
             }
 
             EndReceive(count, failure);
@@ -285,8 +331,8 @@ namespace TurboHTTP.Transport.Tcp
                 return bytesTransferred;
             }
 
-            // The socket is readable, at its end or failed, and this is its only receive, so this does not
-            // block. The array overload: Unity's runtime may serve the Span one through a temporary array.
+            // The socket was polled readable (or at its end, or failed), and this is its only receive, so this
+            // does not block. The array overload: Unity's runtime may serve the Span one through a temporary array.
             MemoryMarshal.TryGetArray((ReadOnlyMemory<byte>)_recvTarget, out var segment);
             int count = _socket.Receive(
                 segment.Array, segment.Offset, segment.Count, SocketFlags.None, out SocketError error);
@@ -448,7 +494,7 @@ namespace TurboHTTP.Transport.Tcp
         }
 
         /// <summary>
-        /// Gives up the starting thread's claim, so the completion or <see cref="Dispose"/> can end the
+        /// Gives up the submitting thread's claim, so the completion or <see cref="Dispose"/> can end the
         /// receive. Throws when the channel is already disposed: Dispose may have run too early to see the
         /// armed source, so nothing may be submitted (#384).
         /// </summary>
@@ -555,9 +601,12 @@ namespace TurboHTTP.Transport.Tcp
         private static void FailPending(SaeaCompletionSource source)
         {
             if (source.TryClaim())
-                source.Publish(0, source.Settle(
-                    new OperationCanceledException("Socket I/O was cancelled (channel disposed).")));
+                source.Publish(0, source.Settle(ChannelDisposed()));
         }
+
+        /// <summary>The failure of an operation its caller already waited on when the channel was disposed.</summary>
+        private static Exception ChannelDisposed() =>
+            new OperationCanceledException("Socket I/O was cancelled (channel disposed).");
 
         private void ReleaseIfDisposed()
         {

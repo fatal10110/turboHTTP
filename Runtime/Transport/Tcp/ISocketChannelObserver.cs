@@ -45,7 +45,8 @@ namespace TurboHTTP.Transport.Tcp
 
         /// <summary>
         /// On the completing thread: a receive ended with a result and its bytes are about to move into the
-        /// caller's memory (#847).
+        /// caller's memory (#847). A direct receive has not checked yet that its socket is readable: when it is
+        /// not, the receive continues and this is called once more for the operation that ends it (#2013).
         /// </summary>
         void BeforeReceiveCopy();
 
