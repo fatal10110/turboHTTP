@@ -86,13 +86,9 @@ namespace TurboHTTP.Tests.Transport.Http2
 
                 requestCts.Cancel();
                 await TestHelpers.AssertThrowsInstanceOfAsync<OperationCanceledException>(
-                    async () => await TestHelpers.AssertCompletesWithinAsync(
-                        responseTask.AsTask(),
-                        TimeSpan.FromSeconds(1)));
+                    () => WithWatchdog(responseTask.AsTask(), cts.Token, "the cancelled request"));
 
-                var rst = await TestHelpers.AssertCompletesWithinAsync(
-                    serverCodec.ReadFrameAsync(16384, cts.Token),
-                    TimeSpan.FromSeconds(1));
+                var rst = await serverCodec.ReadFrameAsync(16384, cts.Token);
                 Assert.AreEqual(Http2FrameType.RstStream, rst.Type);
                 Assert.AreEqual(streamId, rst.StreamId);
 

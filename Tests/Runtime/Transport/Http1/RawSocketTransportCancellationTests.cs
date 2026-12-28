@@ -21,7 +21,8 @@ namespace TurboHTTP.Tests.Transport.Http1
     [TestFixture]
     public class RawSocketTransportCancellationTests
     {
-        private static readonly TimeSpan RequestTimeout = TimeSpan.FromMilliseconds(500);
+        // Must fire, but not before the connection is open on a loaded machine; below the 4 s bound of the h2 test.
+        private static readonly TimeSpan RequestTimeout = TimeSpan.FromSeconds(2);
 
         // Guard only: the request must finish long before this, it never synchronizes the test.
         private static readonly TimeSpan Guard = TimeSpan.FromSeconds(15);

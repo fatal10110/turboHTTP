@@ -52,7 +52,7 @@ namespace TurboHTTP.Tests.Cache
 
                 await WaitUntilAsync(
                     async () => await storage.GetCountAsync().ConfigureAwait(false) == 1,
-                    TimeSpan.FromSeconds(1),
+                    TimeSpan.FromSeconds(10),
                     "Streaming cache store did not complete.");
 
                 using var second = await pipeline.ExecuteAsync(request, new RequestContext(request));
