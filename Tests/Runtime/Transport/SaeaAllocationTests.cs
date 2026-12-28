@@ -37,6 +37,16 @@ namespace TurboHTTP.Tests.Transport
             AssertAllocatesNothing("read", MeasureReads(selectorPlatform, cancellable));
         }
 
+        // #2013: every read's zero-byte wait ends without data, so the read continues as a second operation.
+        [Test]
+        public void PendingRead_WhoseWaitEndedWithoutData_AllocatesNothing()
+        {
+            var rounds = MeasureContinuedReads(out int results);
+
+            AssertAllocatesNothing("continued read", rounds);
+            Assert.AreEqual(2 * (Warmup + Rounds * OperationsPerRound), results, "every read takes two operations");
+        }
+
         [TestCase(true)]
         [TestCase(false)]
         public void PendingWrite_AllocatesNothing(bool cancellable)
@@ -114,6 +124,56 @@ namespace TurboHTTP.Tests.Transport
                 var target = new byte[1024];
                 await MeasureAsync(rounds, foreign, count => ReadAsync(pair.Server, message, stream, target, token, count)).ConfigureAwait(false);
             }, Guard);
+            return rounds;
+        }
+
+        // results: the OS operations that ended with a result.
+        private static AllocationRounds MeasureContinuedReads(out int results)
+        {
+            var rounds = new AllocationRounds();
+            int ended = 0;
+            AssertAsync.Run(async () =>
+            {
+                using var pair = await LoopbackPair.CreateAsync().ConfigureAwait(false);
+                var drained = new byte[1];
+                var hooks = new SocketChannelHooks
+                {
+                    BeforeReceiveCopy = () =>
+                    {
+                        // A read's first operation is the wait: take the byte that ended it out of the socket.
+                        if (Interlocked.Increment(ref ended) % 2 == 1)
+                            pair.Client.Receive(drained);
+                    }
+                };
+                using var channel = new SaeaSocketChannel(
+                    pair.Client, new SocketChannelOptions(shutdownBeforeClose: true, observer: hooks));
+                using var stream = new SocketChannelStream(channel);
+                using var cts = new CancellationTokenSource();
+                var token = cts.Token;
+                var wake = new byte[1];
+                var message = new byte[128];
+                var target = new byte[1024];
+                // One delegate for the whole run: a closure per read would count.
+                Func<bool> continued = () => Volatile.Read(ref ended) % 2 == 1 && channel.IsReceiveArmed;
+
+                await MeasureAsync(rounds, null, async count =>
+                {
+                    for (int i = 0; i < count; i++)
+                    {
+                        var read = stream.ReadAsync(target.AsMemory(), token);
+                        if (read.IsCompleted)
+                            Assert.Fail("the read did not go pending");
+                        pair.Server.Send(wake);
+                        // Sent earlier, the message would make the socket readable for the wait's own check.
+                        if (!SpinWait.SpinUntil(continued, Guard / 2))
+                            Assert.Fail("the read did not continue after its wait ended without data");
+                        pair.Server.Send(message);
+                        if (await read.ConfigureAwait(false) != message.Length)
+                            Assert.Fail("the continued read did not get the message");
+                    }
+                }).ConfigureAwait(false);
+            }, Guard);
+            results = Volatile.Read(ref ended);
             return rounds;
         }
 
