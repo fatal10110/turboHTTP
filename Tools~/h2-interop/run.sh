@@ -3,7 +3,8 @@
 #
 #   Tools~/h2-interop/run.sh                        full job: shadow build, harness build, every row
 #   Tools~/h2-interop/run.sh --only adversarial     only the scripted adversarial-server scenarios (no docker, no TLS)
-#   Tools~/h2-interop/run.sh --only interop         only the interop rows (kestrel, nghttpd, nginx, h2o, go, envoy, nghttpx)
+#   Tools~/h2-interop/run.sh --only interop         only the interop rows (kestrel, nghttpd, nginx, h2o, go, envoy, nghttpx,
+#                                                   nghttp2-settings)
 #   Tools~/h2-interop/run.sh --only soak [-- <soak options>]
 #                                                   only the bidirectional soak (#1343): in-process Kestrel, small socket
 #                                                   buffers, 5 minutes by default; no docker. Never part of the default
@@ -17,7 +18,8 @@
 # Adversarial rows: Tests/Runtime/Transport/Http2/Adversarial (the NUnit suite runs the same scenarios in the
 # host editor) drive a real Http2Connection in memory with hostile frame sequences. Interop rows: the
 # production RawSocketTransport (SslStream, ALPN h2) against Kestrel (in-process), nghttpd, nginx, h2o, Go net/http,
-# Envoy and nghttpx (docker, pinned images, Tools~/h2-interop/docker) over TLS on loopback; the per-run root
+# Envoy, nghttpx and a libnghttp2 server that raises its SETTINGS during an upload (#704) (docker, pinned images,
+# Tools~/h2-interop/docker) over TLS on loopback; the per-run root
 # (Tools~/tls-interop/TestPki.cs) is trusted only through SSL_CERT_FILE/SSL_CERT_DIR. The bc-* rows repeat this with
 # BouncyCastle, directly and through an in-harness CONNECT proxy (#255); BouncyCastle trusts the root through the
 # test-anchor hook. Needs dotnet (SDK 8 with the ASP.NET Core runtime), docker for the containerized rows and the
@@ -103,7 +105,7 @@ if [ "$only" != adversarial ]; then
   envoy_image=envoyproxy/envoy:v1.32.1@sha256:11c73026f1ba7f92e8a6a093e9902465ad10f6ae7d17dd63a5c075bc09f1c93d
   docker pull -q "$nginx_image" >/dev/null
   docker pull -q "$envoy_image" >/dev/null
-  for image in nghttpd nghttpx h2o go; do
+  for image in nghttpd nghttpx h2o go nghttp2-settings; do
     docker build -q -t "turbohttp-h2-interop-$image" "$docker_dir/$image" >/dev/null
   done
   servers=()
@@ -121,6 +123,7 @@ if [ "$only" != adversarial ]; then
   start go turbohttp-h2-interop-go
   start envoy -e ENVOY_UID=0 -v "$docker_dir/envoy/envoy.yaml:/etc/envoy/envoy.yaml:ro" "$envoy_image"
   start nghttpx turbohttp-h2-interop-nghttpx
+  start nghttp2-settings turbohttp-h2-interop-nghttp2-settings
   port() { docker port "$1" 8443/tcp | head -n1 | sed 's/.*://'; }
 
   # The run phase trusts only the per-run root: SSL_CERT_FILE replaces the system bundle and

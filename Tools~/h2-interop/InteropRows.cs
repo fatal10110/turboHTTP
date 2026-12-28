@@ -33,6 +33,7 @@ namespace TurboHTTP.Tools.H2Interop
         public const string SmallBody = "hello over h2\n";
         public const int LargeBytes = 2 * 1024 * 1024;
         public const int UploadBytes = 1024 * 1024;
+        public const int SettingsUploadBytes = 8 * 1024 * 1024;
         public const int ResponseHeaderCount = 40;
         private const string Host = "127.0.0.1";
 
@@ -110,7 +111,7 @@ namespace TurboHTTP.Tools.H2Interop
                 await WaitForListenerAsync(server, port).ConfigureAwait(false);
                 var target = new Target(port, capabilities.EchoesUpload, capabilities.ServesHeaders);
                 var rows = new List<(string, Func<CancellationToken, Task>)>();
-                foreach (var (name, run) in Rows)
+                foreach (var (name, run) in server == SettingsServer ? SettingsRows : Rows)
                 {
                     string full = "interop/" + server + "/" + name;
                     if (filter != null && !full.Contains(filter, StringComparison.Ordinal))
@@ -159,7 +160,14 @@ namespace TurboHTTP.Tools.H2Interop
                 ["go"] = (true, true),
                 ["envoy"] = (false, true),
                 ["nghttpx"] = (true, true),
+                [SettingsServer] = (false, false),
             };
+
+        /// <summary>
+        /// The libnghttp2 server that changes its SETTINGS during an upload (docker/nghttp2-settings/main.c, #704). It
+        /// serves <see cref="SettingsRows"/> and no files, so <see cref="Rows"/> do not run against it.
+        /// </summary>
+        private const string SettingsServer = "nghttp2-settings";
 
         /// <summary>
         /// Rows that fail on a filed client defect: full row name to issue number. Such a row prints KNOWN-FAIL with the
@@ -180,6 +188,14 @@ namespace TurboHTTP.Tools.H2Interop
             ("bc-get-small", BcGetSmallAsync),
             ("bc-connect-get-small", BcConnectGetSmallAsync),
             ("bc-connect-get-large", BcConnectGetLargeAsync),
+        };
+
+        private static readonly (string Name, Func<Target, CancellationToken, Task> Run)[] SettingsRows =
+        {
+            ("settings-raise-max-frame-size", (target, ct) => SettingsRaiseAsync(target, "max-frame-size", ct)),
+            ("settings-raise-initial-window-size", (target, ct) => SettingsRaiseAsync(target, "initial-window-size", ct)),
+            ("settings-raise-header-table-size", (target, ct) => SettingsRaiseAsync(target, "header-table-size", ct)),
+            ("settings-raise-all", (target, ct) => SettingsRaiseAsync(target, "all", ct)),
         };
 
         private sealed class Target
@@ -282,6 +298,82 @@ namespace TurboHTTP.Tools.H2Interop
             }
 
             CheckHttp2(transport, target);
+        }
+
+        // #704: while four uploads and four request loops share one connection, the server raises and lowers the setting
+        // again and again. libnghttp2 enforces the old value until the SETTINGS ACK, so a frame that uses a raised value
+        // before the ACK ends the connection or its stream and fails a request. The uploads repeat until the server's counters show
+        // that enough raises happened during an upload, that frames arrived between a raise and its ACK and that the
+        // client used the raised value after it.
+        private static async Task SettingsRaiseAsync(Target target, string setting, CancellationToken ct)
+        {
+            const int minRaises = 300;
+            const int maxRounds = 30;
+            bool headers = setting == "all" || setting == "header-table-size";
+            using var transport = new RawSocketTransport(null, TlsBackend.SslStream);
+            var body = Pattern(SettingsUploadBytes, 7);
+            for (int round = 1; ; round++)
+            {
+                await UploadRoundAsync(transport, target, "/raise/" + setting, body, ct).ConfigureAwait(false);
+
+                using var response = await SendAsync(transport, target, HttpMethod.GET, "/stats", null, null, ct).ConfigureAwait(false);
+                string stats = response.GetBodyAsString();
+                if (Counter(stats, "raises_used") >= minRaises && Counter(stats, "data_before_ack") >= minRaises &&
+                    (!headers || Counter(stats, "headers_before_ack") >= minRaises))
+                {
+                    Console.WriteLine("     settings-raise-" + setting + ": " + stats);
+                    break;
+                }
+
+                Check(round < maxRounds, "too few raises during " + round + " upload rounds: " + stats);
+            }
+
+            CheckHttp2(transport, target);
+        }
+
+        private static async Task UploadRoundAsync(
+            RawSocketTransport transport, Target target, string path, byte[] body, CancellationToken ct)
+        {
+            var uploads = new Task[4];
+            for (int i = 0; i < uploads.Length; i++)
+                uploads[i] = UploadAsync();
+            var allUploads = Task.WhenAll(uploads);
+
+            // Header blocks during the upload: a raised HEADER_TABLE_SIZE is signalled at the start of the next one.
+            var tasks = new List<Task> { allUploads };
+            for (int i = 0; i < 4; i++)
+                tasks.Add(RequestLoopAsync("x-client-" + i.ToString(CultureInfo.InvariantCulture)));
+            await Task.WhenAll(tasks).ConfigureAwait(false);
+
+            async Task UploadAsync()
+            {
+                using var response = await SendAsync(transport, target, HttpMethod.POST, path, body, null, ct).ConfigureAwait(false);
+                string expected = "received " + body.Length.ToString(CultureInfo.InvariantCulture) + "\n";
+                Check(response.GetBodyAsString() == expected, "upload response: " + response.GetBodyAsString());
+            }
+
+            async Task RequestLoopAsync(string name)
+            {
+                for (int i = 0; !allUploads.IsCompleted; i++)
+                {
+                    var headers = new HttpHeaders();
+                    headers.Set(name, i.ToString(CultureInfo.InvariantCulture));
+                    using var response = await SendAsync(transport, target, HttpMethod.GET, "/", null, headers, ct).ConfigureAwait(false);
+                    Check(response.GetBodyAsString() == "ok\n", "request body: " + response.GetBodyAsString());
+                }
+            }
+        }
+
+        /// <summary>One counter of the settings server's <c>/stats</c> body ("name=value name=value ...").</summary>
+        private static int Counter(string stats, string name)
+        {
+            foreach (string pair in stats.Split(' '))
+            {
+                if (pair.StartsWith(name + "=", StringComparison.Ordinal))
+                    return int.Parse(pair.Substring(name.Length + 1), CultureInfo.InvariantCulture);
+            }
+
+            throw new InvalidOperationException("no counter " + name + ": " + stats);
         }
 
         // BouncyCastle straight to the server: ALPN h2 without a proxy, so a tunnel failure below is not a BC one.
