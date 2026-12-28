@@ -237,9 +237,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - WebSocket: permessage-deflate can keep its window between messages (context takeover):
-  `PerMessageDeflateOptions` with `clientNoContextTakeover: false` and/or `serverNoContextTakeover: false`, which
-  the constructor rejected before. Experimental, like the rest of permessage-deflate, and not yet run on Unity
-  (#1097).
+  `PerMessageDeflateOptions` with `clientNoContextTakeover: false` and/or `serverNoContextTakeover: false` (the
+  constructor rejected `serverNoContextTakeover: false` before). Experimental, like the rest of permessage-deflate,
+  and not yet run on Unity (#1097).
 - `Http2Options.Enabled` (default `true`) keeps a client on HTTP/1.1. A server that answers
   `HTTP_1_1_REQUIRED` moves its origin to HTTP/1.1, and the refused request is sent once more when that is safe.
 - `WebSocketConnectionOptions.DeliverPooledMessages` (default `false`): `OnMessage` gets the pooled message

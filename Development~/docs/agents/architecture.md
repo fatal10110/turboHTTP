@@ -124,9 +124,9 @@ recorded in the PR and in this table.
   `TcpConnectionPoolSeams` passed to its internal constructor; the public constructors pass `Default` (#1958).
 - TLS providers behind `ITlsProvider`/`TlsProviderSelector`: `SslStream` (TLS 1.2 and 1.3 by name on .NET, the
   TLS stack's choice on Mono and IL2CPP; TLS 1.2 minimum enforced after handshake, ALPN via runtime probe) and
-  BouncyCastle. Auto selection and the fallback rules are in `platform.md`. BouncyCastle runs the handshake input that can reach the platform
-  verifier on `PlatformVerifierThread`, one new thread per step and at most 16 at once, so no pool thread blocks
-  on a verdict (#923).
+  BouncyCastle. Auto selection and the fallback rules are in `platform.md`. BouncyCastle runs the handshake input
+  that can reach the platform verifier on `PlatformVerifierThread`, one new thread per step and at most 16 at once,
+  so no pool thread blocks on a verdict (#923).
 - HTTP/1.1: `Http11RequestSerializer`, `Http11ResponseParser`, `Http11ResponseBodySource`; framing
   headers are transport-owned; CR/LF/token validation at serialization. `BufferedStreamReader` races every
   pending read, head reads included, without allocating a race per read. A direct request that finds an idle
