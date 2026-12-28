@@ -12,12 +12,13 @@ namespace TurboHTTP.Transport.Tls
     /// <remarks>
     /// <para>The chain engine uses the current user's trust store (which includes the machine
     /// roots, enterprise roots and the disallowed store), at the caller's verification time, with
-    /// revocation off (decision A) and no AIA fetch. The automatic update of Windows' own root
-    /// program is not disabled (#938), but the call still asks for cached URLs only, and Microsoft
-    /// documents that flag as excluding third-party roots too. So a root the machine has not
-    /// installed yet may still be untrusted here where SChannel would fetch it.</para>
+    /// revocation off (decision A) and no AIA fetch. Windows may download a root of its own root
+    /// program that the machine has not installed yet (#938). That happens inside the call, so
+    /// <see cref="PlatformVerifierLimits.Timeout"/> bounds it; Microsoft documents
+    /// <c>dwUrlRetrievalTimeout</c> of this call for revocation only.</para>
     /// <para>Test anchors (loopback fixtures only) run through a private chain engine whose
-    /// exclusive root store holds exactly those anchors; production registers none.</para>
+    /// exclusive root store holds exactly those anchors and that downloads nothing; production
+    /// registers none.</para>
     /// <para>Every handle (stores, certificate context, engine, chain context) is released once in
     /// <c>finally</c>. Compiled on every platform (the import resolves on first call), installed
     /// only on Windows.</para>
@@ -41,11 +42,15 @@ namespace TurboHTTP.Transport.Tls
         private const uint MaxCertificateBytes = 64 * 1024;
 
         /// <summary>
-        /// <c>dwFlags</c> of <c>CertGetCertificateChain</c>. No revocation flag (decision A) and no
-        /// <c>CERT_CHAIN_DISABLE_AUTH_ROOT_AUTO_UPDATE</c> (#938); both flags here only limit what
-        /// crypt32 may download, neither relaxes a check.
+        /// <c>dwFlags</c> of <c>CertGetCertificateChain</c> for the platform trust store. No revocation
+        /// flag (decision A). Neither <c>CERT_CHAIN_DISABLE_AUTH_ROOT_AUTO_UPDATE</c> nor
+        /// <c>CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL</c>: both block the download of a missing root
+        /// (#938). AIA has its own flag and stays off.
         /// </summary>
-        internal const uint ChainFlags = CertChainCacheOnlyUrlRetrieval | CertChainDisableAia;
+        internal const uint ChainFlags = CertChainDisableAia;
+
+        /// <summary><see cref="ChainFlags"/> for test anchors: a loopback fixture needs no download.</summary>
+        internal const uint TestAnchorChainFlags = ChainFlags | CertChainCacheOnlyUrlRetrieval;
 
         private static readonly IntPtr CertStoreProvMemory = (IntPtr)2;
         private static readonly IntPtr CertChainPolicySsl = (IntPtr)4;
@@ -159,7 +164,8 @@ namespace TurboHTTP.Transport.Tls
                     para.RequestedUsage.Usage.cUsageIdentifier = 1;
                     para.RequestedUsage.Usage.rgpszUsageIdentifier = usage.AddrOfPinnedObject();
 
-                    built = CertGetCertificateChain(engine, leaf, ref fileTime, extraStore, ref para, ChainFlags,
+                    uint flags = engine == IntPtr.Zero ? ChainFlags : TestAnchorChainFlags;
+                    built = CertGetCertificateChain(engine, leaf, ref fileTime, extraStore, ref para, flags,
                         IntPtr.Zero, out chain) != 0 && chain != IntPtr.Zero;
                 }
                 finally

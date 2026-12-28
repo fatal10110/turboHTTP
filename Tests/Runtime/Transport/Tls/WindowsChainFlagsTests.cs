@@ -19,21 +19,27 @@ namespace TurboHTTP.Tests.Transport.Tls
         private const uint RevocationChecks = 0x10000000 | 0x20000000 | 0x40000000 | 0x04000000;
 
         [Test]
-        public void ChainFlags_AreCachedUrlsOnlyAndNoAia()
+        public void ChainFlags_AreNoAiaOnly()
         {
-            Assert.AreEqual(CacheOnlyUrlRetrieval | DisableAia, Win.ChainFlags);
+            Assert.AreEqual(DisableAia, Win.ChainFlags);
         }
 
         [Test]
-        public void ChainFlags_DoNotDisableTheRootAutoUpdate()
+        public void ChainFlags_DoNotBlockADownloadOfAWindowsRoot()
         {
-            Assert.AreEqual(0u, Win.ChainFlags & DisableAuthRootAutoUpdate);
+            Assert.AreEqual(0u, Win.ChainFlags & (DisableAuthRootAutoUpdate | CacheOnlyUrlRetrieval));
+        }
+
+        [Test]
+        public void TestAnchorChainFlags_DownloadNothing()
+        {
+            Assert.AreEqual(CacheOnlyUrlRetrieval | DisableAia, Win.TestAnchorChainFlags);
         }
 
         [Test]
         public void ChainFlags_RequestNoRevocationCheck()
         {
-            Assert.AreEqual(0u, Win.ChainFlags & RevocationChecks);
+            Assert.AreEqual(0u, (Win.ChainFlags | Win.TestAnchorChainFlags) & RevocationChecks);
         }
     }
 }
