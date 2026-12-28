@@ -2,6 +2,7 @@
 
 2026-12-28, commit 6d1b3147 (main 04abf7dc plus the test changes of this lane). This is a result of the Unity-free
 harness on .NET 8, not of Unity: the host-editor, player and emulator runs of both issues are still open.
+The two "second round" rows ran on commit ac73d6c2, which changed more tests; the other rows were not repeated on it.
 
 ## Environment and method
 
@@ -17,6 +18,8 @@ was left out or repeated.
 | --- | --- | --- | --- | --- |
 | #887, converted Http1 and WebSocket tests | 23 | 8 + 8 | 59 | 200 of 200 |
 | #1333, converted Http2, WebSocket and Cache tests | 71 | 8 + 8 | 57 | 100 of 100 |
+| #887, second round (ac73d6c2) | 5 | 8 + 8 | 53 | 200 of 200 |
+| #1333, second round (ac73d6c2) | 18 | 8 + 8 | 57 | 100 of 100 |
 | `Http1/` and `WebSocket/` folders | 1709 | 8 + 4 | 54 | 40 of 40 |
 | `Http2/` and `Cache/` folders | 2816 | 8 + 4 | 56 | 40 of 40 |
 | `Http1/` and `WebSocket/` folders on main 04abf7dc, before the changes | 1709 | 4 + 4 | 31 | 24 of 24 |
@@ -39,6 +42,8 @@ the tests the harness compiles (files without `UnityEngine`, `UnityEditor` or `U
   `RawSocketTransport_ExpectContinue_Timeout_Late100DuringSlowBody_CompletesWithoutByteLoss`,
   `RawSocketTransport_ExpectContinue_Timeout_Late103DuringSlowBody_CompletesFinalResponse`,
   `ReusedConnectionCancelCauseTests` (10 cases), `KeepAlive_ApplicationResumeDuringPongWindow_RestartsDeadline`.
+- Second round: `SilentReusedConnection_CallerCancelOrRequestTimeout_KeepsItsErrorAndIsNotRetried` (2 cases) and
+  `RawSocketTransportCancellationTests` (3 tests). Their request timeouts of 200 and 500 ms are now 2 s.
 
 ## Tests in the #1333 set
 
@@ -70,6 +75,18 @@ three times, so 34 names are 71 tests.
   `WebSocketClient_EventOnly_RaisesOnClosedAfterMessagesAheadOfClose`,
   `CloseAsync_ZeroCloseHandshakeTimeout_WaitsForThePeersClose`, `CloseHandshakeLimit_ZeroIsNoLimit`,
   `PeerClose_ZeroCloseHandshakeTimeout_WaitsForServerToCloseTransport`, `CloseAsync_WaitsForServerToCloseTransport`.
+
+The second round is 10 names, 18 tests. They had bounds of 1 or 2 s on something that must arrive; now the test's own
+10 s watchdog (Http2) or 10 s (Cache) ends the wait.
+
+- Http2: `SendPostRequest_WithExpectContinue_Interim100_SendsBodyAfterContinue`,
+  `SendPostRequest_WithExpectContinue_FinalResponseSkipsBody`, `SendPostRequest_WithExpectContinue_TimeoutSendsBody`,
+  `SendRequest_Cancelled_SendsRstStream`.
+- Cache: `CacheInterceptor_StaleWhileRevalidate_ServesStaleAndUsesBackgroundContext`,
+  `CacheInterceptor_QueuesStoreAfterInnerResponseEndReturns`,
+  `CacheInterceptor_WaitsForPendingStoreBeforeServingNextLookup`,
+  `CacheInterceptor_FaultedPendingStore_DoesNotAbortNextLookup`,
+  `CacheInterceptor_Dispose_CancelsBackgroundRevalidation`, `CacheInterceptor_StreamingResponse_CachesAfterNaturalEof`.
 
 ## Not run here
 
