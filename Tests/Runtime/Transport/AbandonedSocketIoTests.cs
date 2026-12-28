@@ -153,7 +153,7 @@ namespace TurboHTTP.Tests.Transport
             RunOrderingTest(stream, async () =>
             {
                 using var cts = new CancellationTokenSource();
-                var parse = Http11ResponseParser.ParseHeadAsync(stream, HttpMethod.GET, cts.Token);
+                var parse = Http11ResponseParser.ParseHeadAsync(stream, HttpMethod.GET, cts.Token).AsTask();
                 await AssertCompletesAsync(stream.ReadPending, "the head read never started");
                 cts.Cancel();
                 Assert.IsInstanceOf<OperationCanceledException>(await CaptureAsync(parse));
@@ -169,7 +169,7 @@ namespace TurboHTTP.Tests.Transport
                 var reader = new BufferedStreamReader(stream);
                 reader.BeginBody();
                 using var cts = new CancellationTokenSource();
-                var read = reader.EnsureBufferedAsync(cts.Token);
+                var read = reader.EnsureBufferedAsync(cts.Token).AsTask();
                 await AssertCompletesAsync(stream.ReadPending, "the body read never started");
                 cts.Cancel();
                 Assert.IsInstanceOf<OperationCanceledException>(await CaptureAsync(read));

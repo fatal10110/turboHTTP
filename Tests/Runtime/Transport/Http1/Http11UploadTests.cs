@@ -59,7 +59,7 @@ namespace TurboHTTP.Tests.Transport.Http1
                 var context = new RequestContext(request);
                 using var stream = new NetworkStream(client, ownsSocket: false);
 
-                using var head = await Http11Exchange.SendAsync(
+                using var head = await Http11ExchangeRunner.SendAsync(
                     stream,
                     new BufferedStreamReader(stream),
                     request,
@@ -102,7 +102,7 @@ namespace TurboHTTP.Tests.Transport.Http1
                 var writeState = new Http11RequestWriteState();
                 using var stream = new NetworkStream(client, ownsSocket: false);
 
-                using var head = await Http11Exchange.SendAsync(
+                using var head = await Http11ExchangeRunner.SendAsync(
                     stream,
                     new BufferedStreamReader(stream),
                     request,

@@ -100,7 +100,7 @@ namespace TurboHTTP.Tests.Transport.Http1
                     gatedWrite: 3,
                     gate: () => WaitForResponseAsync(responseSent.Task, client, EarlyRejection.Length));
 
-                using var head = await Http11Exchange.SendAsync(
+                using var head = await Http11ExchangeRunner.SendAsync(
                     stream,
                     new BufferedStreamReader(stream),
                     request,
@@ -149,7 +149,7 @@ namespace TurboHTTP.Tests.Transport.Http1
                 var writeState = new Http11RequestWriteState();
                 var context = new RequestContext(request);
 
-                using var head = await Http11Exchange.SendAsync(
+                using var head = await Http11ExchangeRunner.SendAsync(
                     client.Tls,
                     new BufferedStreamReader(client.Tls),
                     request,
@@ -197,7 +197,7 @@ namespace TurboHTTP.Tests.Transport.Http1
                 stream.Body = body;
                 var writeState = new Http11RequestWriteState();
 
-                using var head = await Http11Exchange.SendAsync(
+                using var head = await Http11ExchangeRunner.SendAsync(
                     stream,
                     new BufferedStreamReader(stream),
                     request,
@@ -251,7 +251,7 @@ namespace TurboHTTP.Tests.Transport.Http1
                     Timeout.InfiniteTimeSpan, CancellationToken.None, CancellationToken.None);
 
                 // A reused connection: the first-byte watchdog is armed; its abort only records the call.
-                using var head = await Http11Exchange.SendAsync(
+                using var head = await Http11ExchangeRunner.SendAsync(
                     stream,
                     new BufferedStreamReader(stream),
                     request,

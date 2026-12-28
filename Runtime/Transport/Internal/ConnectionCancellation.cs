@@ -28,12 +28,17 @@ namespace TurboHTTP.Transport.Internal
             if (!ct.CanBeCanceled)
                 return default;
 
-            return ct.Register(static state =>
-            {
-                var pooled = (PooledConnection)state;
-                try { pooled.Socket?.Shutdown(SocketShutdown.Both); } catch { /* not connected or already closed */ }
-                try { pooled.Dispose(); } catch { /* best effort */ }
-            }, connection);
+            return ct.Register(static state => Close((PooledConnection)state), connection);
+        }
+
+        /// <summary>
+        /// What <see cref="RegisterDisposeOnCancel"/> does when the token fires. Also the callback of
+        /// <see cref="Http1.BufferedStreamReader.CloseOnCancel"/>, which the HTTP/1.1 exchange uses instead.
+        /// </summary>
+        internal static void Close(PooledConnection connection)
+        {
+            try { connection.Socket?.Shutdown(SocketShutdown.Both); } catch { /* not connected or already closed */ }
+            try { connection.Dispose(); } catch { /* best effort */ }
         }
 
         /// <summary>

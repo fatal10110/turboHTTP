@@ -102,7 +102,7 @@ namespace TurboHTTP.Tests.Transport
         public void HeadRead_Abandoned_IsNotCounted_ButItsStreamIsDisposed()
         {
             var stream = new AbandonedReadStream();
-            RunUncountedReadTest(stream, ct => Http11ResponseParser.ParseHeadAsync(stream, HttpMethod.GET, ct));
+            RunUncountedReadTest(stream, ct => Http11ResponseParser.ParseHeadAsync(stream, HttpMethod.GET, ct).AsTask());
         }
 
         [Test]
@@ -111,7 +111,7 @@ namespace TurboHTTP.Tests.Transport
             var stream = new AbandonedReadStream();
             var reader = new BufferedStreamReader(stream);
             reader.BeginBody();
-            RunUncountedReadTest(stream, ct => reader.EnsureBufferedAsync(ct));
+            RunUncountedReadTest(stream, ct => reader.EnsureBufferedAsync(ct).AsTask());
         }
 
         private static void RunUncountedReadTest(AbandonedReadStream stream, Func<CancellationToken, Task> read)
