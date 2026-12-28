@@ -24,6 +24,8 @@ namespace TurboHTTP.Tests.Transport.Http1
     {
         // Guard only: never synchronizes a test.
         private static readonly TimeSpan Guard = TimeSpan.FromSeconds(15);
+        // A request timeout that fires, but not before the request head reached the server on a loaded machine.
+        private static readonly TimeSpan HeadArrives = TimeSpan.FromSeconds(2);
         private static readonly TimeSpan NeverFires = TimeSpan.FromMinutes(10);
 
         [Test]
@@ -228,7 +230,7 @@ namespace TurboHTTP.Tests.Transport.Http1
 
                 // The same connection, so the watchdog is armed; it gets no answer.
                 var second = client.Get(server.Url)
-                    .WithTimeout(callerCancels ? NeverFires : TimeSpan.FromMilliseconds(200))
+                    .WithTimeout(callerCancels ? NeverFires : HeadArrives)
                     .SendBufferedAsync(caller.Token)
                     .AsTask();
                 await server.ReadRequestAsync();

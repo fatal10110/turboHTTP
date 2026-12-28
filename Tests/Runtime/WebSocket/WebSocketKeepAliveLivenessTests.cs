@@ -252,7 +252,8 @@ namespace TurboHTTP.Tests.WebSocket
             {
                 var options = CreateOptions();
                 options.PingInterval = TimeSpan.FromMilliseconds(50);
-                options.PongTimeout = TimeSpan.FromMilliseconds(300);
+                // The resume below must come within this window; past it only the grace re-check would see the resume.
+                options.PongTimeout = TimeSpan.FromSeconds(3);
 
                 using var peer = new InMemoryWebSocketPeer { AnswerPings = false };
                 var connection = new WebSocketConnection { KeepAliveGracePeriodOverride = TimeSpan.FromSeconds(30) };

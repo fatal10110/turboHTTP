@@ -286,6 +286,7 @@ namespace TurboHTTP.Tests.Transport.Http1
         {
             AssertAsync.Run(async () =>
             {
+                var followUpAccepted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
                 using var server = new HttpServer(async (client, index) =>
                 {
                     using var stream = client.GetStream();
@@ -296,11 +297,15 @@ namespace TurboHTTP.Tests.Transport.Http1
                         await WriteResponseAsync(
                             stream,
                             "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: keep-alive\r\n\r\nHello");
-                        await Task.Delay(TimeSpan.FromMilliseconds(100));
+
+                        // Open and silent until the follow-up came on another connection: a follow-up sent on
+                        // this one gets no answer.
+                        await followUpAccepted.Task;
                         client.Close();
                         return;
                     }
 
+                    followUpAccepted.TrySetResult(true);
                     await WriteResponseAsync(
                         stream,
                         "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
@@ -614,7 +619,7 @@ namespace TurboHTTP.Tests.Transport.Http1
                         http2Options: new Http2Options(),
                         streamingOptions: new StreamingOptions
                         {
-                            ExpectContinueTimeoutMs = 500
+                            ExpectContinueTimeoutMs = 30000 // never ends in the test: its end would send the body
                         }),
                     DisposeTransport = true
                 });
@@ -667,7 +672,7 @@ namespace TurboHTTP.Tests.Transport.Http1
                         http2Options: new Http2Options(),
                         streamingOptions: new StreamingOptions
                         {
-                            ExpectContinueTimeoutMs = 500
+                            ExpectContinueTimeoutMs = 30000 // never ends in the test: its end would send the body
                         }),
                     DisposeTransport = true
                 });
@@ -772,7 +777,7 @@ namespace TurboHTTP.Tests.Transport.Http1
                     var captured = await ReadRequestStartAndHeadersAsync(stream);
                     captured.Headers.TryGetValue("Expect", out expectHeader);
 
-                    await Task.Delay(TimeSpan.FromMilliseconds(150));
+                    // No 100: only the end of the client's wait sends the body.
                     var bodyBytes = await ReadExactAsync(stream, int.Parse(captured.Headers["Content-Length"]));
                     requestBody = Encoding.UTF8.GetString(bodyBytes);
 
@@ -819,6 +824,7 @@ namespace TurboHTTP.Tests.Transport.Http1
                 string expectHeader = null;
                 byte[] requestBody = null;
                 var payload = Encoding.ASCII.GetBytes(new string('x', 300));
+                var interimSent = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
 
                 using var server = new HttpServer(async (client, _) =>
                 {
@@ -828,6 +834,7 @@ namespace TurboHTTP.Tests.Transport.Http1
 
                     var firstChunk = await ReadExactAsync(stream, 100);
                     await WriteResponseHeadAsync(stream, "HTTP/1.1 100 Continue\r\n\r\n");
+                    interimSent.TrySetResult(true);
 
                     var remaining = await ReadExactAsync(stream, payload.Length - firstChunk.Length);
                     requestBody = new byte[payload.Length];
@@ -840,10 +847,10 @@ namespace TurboHTTP.Tests.Transport.Http1
                     client.Close();
                 });
 
-                using var bodyStream = new DelayedChunkReadStream(
+                using var bodyStream = new GatedChunkReadStream(
                     payload,
                     chunkSize: 100,
-                    delayPerRead: TimeSpan.FromMilliseconds(100));
+                    afterFirstChunk: interimSent.Task);
                 using var client = new UHttpClient(new UHttpClientOptions
                 {
                     AllowCleartext = true,
@@ -880,6 +887,7 @@ namespace TurboHTTP.Tests.Transport.Http1
                 string expectHeader = null;
                 byte[] requestBody = null;
                 var payload = Encoding.ASCII.GetBytes(new string('y', 300));
+                var interimSent = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
 
                 using var server = new HttpServer(async (client, _) =>
                 {
@@ -887,12 +895,17 @@ namespace TurboHTTP.Tests.Transport.Http1
                     var captured = await ReadRequestStartAndHeadersAsync(stream);
                     captured.Headers.TryGetValue("Expect", out expectHeader);
 
-                    await Task.Delay(TimeSpan.FromMilliseconds(80));
+                    // The first chunk shows that the client's wait for the 100 ended.
+                    var firstChunk = await ReadExactAsync(stream, 100);
                     await WriteResponseHeadAsync(
                         stream,
                         "HTTP/1.1 103 Early Hints\r\nLink: </style.css>; rel=preload; as=style\r\n\r\n");
+                    interimSent.TrySetResult(true);
 
-                    requestBody = await ReadExactAsync(stream, payload.Length);
+                    var remaining = await ReadExactAsync(stream, payload.Length - firstChunk.Length);
+                    requestBody = new byte[payload.Length];
+                    Buffer.BlockCopy(firstChunk, 0, requestBody, 0, firstChunk.Length);
+                    Buffer.BlockCopy(remaining, 0, requestBody, firstChunk.Length, remaining.Length);
 
                     await WriteResponseAsync(
                         stream,
@@ -900,10 +913,10 @@ namespace TurboHTTP.Tests.Transport.Http1
                     client.Close();
                 });
 
-                using var bodyStream = new DelayedChunkReadStream(
+                using var bodyStream = new GatedChunkReadStream(
                     payload,
                     chunkSize: 100,
-                    delayPerRead: TimeSpan.FromMilliseconds(100));
+                    afterFirstChunk: interimSent.Task);
                 using var client = new UHttpClient(new UHttpClientOptions
                 {
                     AllowCleartext = true,
@@ -2783,18 +2796,19 @@ namespace TurboHTTP.Tests.Transport.Http1
             public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
         }
 
-        private sealed class DelayedChunkReadStream : Stream
+        /// <summary>Gives the body in chunks; every chunk after the first waits for a task.</summary>
+        private sealed class GatedChunkReadStream : Stream
         {
             private readonly byte[] _bytes;
             private readonly int _chunkSize;
-            private readonly TimeSpan _delayPerRead;
+            private readonly Task _afterFirstChunk;
             private int _position;
 
-            public DelayedChunkReadStream(byte[] bytes, int chunkSize, TimeSpan delayPerRead)
+            public GatedChunkReadStream(byte[] bytes, int chunkSize, Task afterFirstChunk)
             {
                 _bytes = bytes ?? Array.Empty<byte>();
                 _chunkSize = chunkSize <= 0 ? throw new ArgumentOutOfRangeException(nameof(chunkSize)) : chunkSize;
-                _delayPerRead = delayPerRead;
+                _afterFirstChunk = afterFirstChunk ?? throw new ArgumentNullException(nameof(afterFirstChunk));
             }
 
             public int BytesRead { get; private set; }
@@ -2814,21 +2828,7 @@ namespace TurboHTTP.Tests.Transport.Http1
             {
             }
 
-            public override int Read(byte[] buffer, int offset, int count)
-            {
-                if (_position >= _bytes.Length)
-                    return 0;
-
-                if (_delayPerRead > TimeSpan.Zero)
-                    Task.Delay(_delayPerRead).GetAwaiter().GetResult(); // blocking-ok: a synchronous Stream.Read has to block
-
-                int bytesToCopy = Math.Min(Math.Min(count, _chunkSize), _bytes.Length - _position);
-                Buffer.BlockCopy(_bytes, _position, buffer, offset, bytesToCopy);
-                _position += bytesToCopy;
-                BytesRead += bytesToCopy;
-                ReadCount++;
-                return bytesToCopy;
-            }
+            public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
 
             public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
             {
@@ -2840,8 +2840,8 @@ namespace TurboHTTP.Tests.Transport.Http1
                 if (_position >= _bytes.Length)
                     return 0;
 
-                if (_delayPerRead > TimeSpan.Zero)
-                    await Task.Delay(_delayPerRead, cancellationToken).ConfigureAwait(false);
+                if (_position > 0)
+                    await _afterFirstChunk.ConfigureAwait(false);
 
                 int bytesToCopy = Math.Min(Math.Min(buffer.Length, _chunkSize), _bytes.Length - _position);
                 _bytes.AsMemory(_position, bytesToCopy).CopyTo(buffer);

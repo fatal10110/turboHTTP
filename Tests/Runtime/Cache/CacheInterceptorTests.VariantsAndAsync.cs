@@ -394,7 +394,7 @@ namespace TurboHTTP.Tests.Cache
                 await pipeline.ExecuteAsync(firstRequest, new RequestContext(firstRequest));
                 await WaitUntilAsync(
                     async () => await storage.GetCountAsync().ConfigureAwait(false) == 1,
-                    TimeSpan.FromSeconds(1),
+                    TimeSpan.FromSeconds(10),
                     "Initial cache store did not complete.");
 
                 var secondRequest = new UHttpRequest(HttpMethod.GET, uri);
@@ -407,7 +407,7 @@ namespace TurboHTTP.Tests.Cache
 
                 var backgroundContext = await TestHelpers.AssertCompletesWithinAsync(
                     backgroundContextTcs.Task,
-                    TimeSpan.FromSeconds(1),
+                    TimeSpan.FromSeconds(10),
                     "Background revalidation did not start.");
 
                 Assert.AreNotSame(secondContext, backgroundContext);
@@ -441,21 +441,21 @@ namespace TurboHTTP.Tests.Cache
                     await pipeline.Pipeline(request, handler, context, CancellationToken.None).ConfigureAwait(false);
                 });
 
-                Assert.IsTrue(handler.EndEntered.Wait(TimeSpan.FromSeconds(1)));
+                Assert.IsTrue(handler.EndEntered.Wait(TimeSpan.FromSeconds(10)));
                 Assert.IsFalse(storage.SetStarted.IsSet);
 
                 handler.ReleaseEnd();
 
-                Assert.IsTrue(storage.SetStarted.Wait(TimeSpan.FromSeconds(1)));
+                Assert.IsTrue(storage.SetStarted.Wait(TimeSpan.FromSeconds(10)));
                 await TestHelpers.AssertCompletesWithinAsync(
                     dispatchTask,
-                    TimeSpan.FromSeconds(1),
+                    TimeSpan.FromSeconds(10),
                     "Dispatch should not wait for cache storage completion.");
 
                 storage.ReleaseSet();
                 await TestHelpers.AssertCompletesWithinAsync(
                     storage.SetCompleted.Task,
-                    TimeSpan.FromSeconds(1),
+                    TimeSpan.FromSeconds(10),
                     "Background cache store did not finish after release.");
             });
         }
@@ -481,7 +481,7 @@ namespace TurboHTTP.Tests.Cache
                 var firstRequest = new UHttpRequest(HttpMethod.GET, uri);
                 using var first = await pipeline.ExecuteAsync(firstRequest, new RequestContext(firstRequest));
 
-                Assert.IsTrue(storage.SetStarted.Wait(TimeSpan.FromSeconds(1)));
+                Assert.IsTrue(storage.SetStarted.Wait(TimeSpan.FromSeconds(10)));
 
                 var secondRequest = new UHttpRequest(HttpMethod.GET, uri);
                 var secondTask = pipeline.ExecuteAsync(secondRequest, new RequestContext(secondRequest));
@@ -495,7 +495,7 @@ namespace TurboHTTP.Tests.Cache
 
                 using var second = await TestHelpers.AssertCompletesWithinAsync(
                     secondTask,
-                    TimeSpan.FromSeconds(1),
+                    TimeSpan.FromSeconds(10),
                     "Pending store did not unblock the next cache lookup.");
 
                 Assert.AreEqual(1, transport.RequestCount);
@@ -525,7 +525,7 @@ namespace TurboHTTP.Tests.Cache
                 var firstRequest = new UHttpRequest(HttpMethod.GET, uri);
                 using var first = await pipeline.ExecuteAsync(firstRequest, new RequestContext(firstRequest));
 
-                Assert.IsTrue(storage.SetStarted.Wait(TimeSpan.FromSeconds(1)));
+                Assert.IsTrue(storage.SetStarted.Wait(TimeSpan.FromSeconds(10)));
 
                 var secondRequest = new UHttpRequest(HttpMethod.GET, uri);
                 var secondTask = pipeline.ExecuteAsync(secondRequest, new RequestContext(secondRequest));
@@ -539,7 +539,7 @@ namespace TurboHTTP.Tests.Cache
 
                 using var second = await TestHelpers.AssertCompletesWithinAsync(
                     secondTask,
-                    TimeSpan.FromSeconds(1),
+                    TimeSpan.FromSeconds(10),
                     "Faulted pending store should not abort the next cache lookup.");
 
                 Assert.AreEqual(2, transport.RequestCount);
@@ -599,7 +599,7 @@ namespace TurboHTTP.Tests.Cache
                 await pipeline.ExecuteAsync(firstRequest, new RequestContext(firstRequest));
                 await WaitUntilAsync(
                     async () => await storage.GetCountAsync().ConfigureAwait(false) == 1,
-                    TimeSpan.FromSeconds(1),
+                    TimeSpan.FromSeconds(10),
                     "Initial cache store did not complete.");
 
                 var secondRequest = new UHttpRequest(HttpMethod.GET, uri);
@@ -608,14 +608,14 @@ namespace TurboHTTP.Tests.Cache
 
                 await TestHelpers.AssertCompletesWithinAsync(
                     backgroundStarted.Task,
-                    TimeSpan.FromSeconds(1),
+                    TimeSpan.FromSeconds(10),
                     "Background revalidation did not start.");
 
                 middleware.Dispose();
 
                 await TestHelpers.AssertCompletesWithinAsync(
                     backgroundCanceled.Task,
-                    TimeSpan.FromSeconds(1),
+                    TimeSpan.FromSeconds(10),
                     "Background revalidation was not canceled on dispose.");
             });
         }

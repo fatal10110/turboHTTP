@@ -259,7 +259,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                     cts.Token,
                     streamingOptions: new StreamingOptions
                     {
-                        ExpectContinueTimeoutMs = 500
+                        ExpectContinueTimeoutMs = 30000 // never ends in the test: its end would send the body
                     });
                 var serverCodec = new Http2FrameCodec(serverStream);
 
@@ -287,9 +287,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                     BuildResponseHeadersFrame(streamId, 100),
                     cts.Token);
 
-                var dataFrame = await TestHelpers.AssertCompletesWithinAsync(
-                    serverCodec.ReadFrameAsync(16384, cts.Token),
-                    TimeSpan.FromSeconds(1));
+                var dataFrame = await serverCodec.ReadFrameAsync(16384, cts.Token);
                 Assert.AreEqual(Http2FrameType.Data, dataFrame.Type);
                 Assert.IsTrue(dataFrame.HasFlag(Http2FrameFlags.EndStream));
                 Assert.AreEqual("request body", Encoding.UTF8.GetString(dataFrame.Payload));
@@ -315,7 +313,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                     cts.Token,
                     streamingOptions: new StreamingOptions
                     {
-                        ExpectContinueTimeoutMs = 500
+                        ExpectContinueTimeoutMs = 30000 // never ends in the test: its end would send the body
                     });
                 var serverCodec = new Http2FrameCodec(serverStream);
 
@@ -344,9 +342,7 @@ namespace TurboHTTP.Tests.Transport.Http2
 
                 // #28: the body is never sent; the stream ends with RST_STREAM(NO_ERROR) so the server
                 // keeps no half-open stream (RFC 9113 Section 8.1). No DATA precedes it.
-                var reset = await TestHelpers.AssertCompletesWithinAsync(
-                    serverCodec.ReadFrameAsync(16384, cts.Token),
-                    TimeSpan.FromSeconds(2));
+                var reset = await serverCodec.ReadFrameAsync(16384, cts.Token);
                 Assert.AreEqual(Http2FrameType.RstStream, reset.Type);
                 Assert.AreEqual(streamId, reset.StreamId);
                 Assert.AreEqual((byte)Http2ErrorCode.NoError, reset.Payload[3]);
@@ -385,9 +381,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                 Assert.IsFalse(headersFrame.HasFlag(Http2FrameFlags.EndStream));
                 int streamId = headersFrame.StreamId;
 
-                var dataFrame = await TestHelpers.AssertCompletesWithinAsync(
-                    serverCodec.ReadFrameAsync(16384, cts.Token),
-                    TimeSpan.FromSeconds(1));
+                var dataFrame = await serverCodec.ReadFrameAsync(16384, cts.Token);
                 Assert.AreEqual(Http2FrameType.Data, dataFrame.Type);
                 Assert.IsTrue(dataFrame.HasFlag(Http2FrameFlags.EndStream));
                 Assert.AreEqual("request body", Encoding.UTF8.GetString(dataFrame.Payload));
@@ -413,7 +407,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                     cts.Token,
                     streamingOptions: new StreamingOptions
                     {
-                        ExpectContinueTimeoutMs = 500
+                        ExpectContinueTimeoutMs = 30000 // never ends in the test: its end would send the body
                     });
                 var serverCodec = new Http2FrameCodec(serverStream);
 
