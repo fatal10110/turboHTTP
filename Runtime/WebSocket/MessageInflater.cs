@@ -47,6 +47,7 @@ namespace TurboHTTP.WebSocket
         private readonly HuffmanTable _distances = new HuffmanTable(MaxDistanceCodes);
         private readonly byte[] _codeLengths = new byte[MaxLiteralCodes + MaxDistanceCodes];
 
+        /// <summary>Creates an inflater for one connection's inbound messages.</summary>
         /// <param name="keepWindow">Whether a message may refer back into earlier ones (context takeover).</param>
         public MessageInflater(bool keepWindow)
         {
@@ -157,8 +158,8 @@ namespace TurboHTTP.WebSocket
         }
 
         /// <summary>
-        /// Decodes symbols while the payload has 8 more bytes to load, the output array has room, matches stay inside
-        /// this message and codes are in the fast tables. True at the end of the block; false at the first symbol that
+        /// Decodes symbols while the payload has 8 more bytes to load, the output array has room and matches stay inside
+        /// this message. True at the end of the block; false at the first symbol that
         /// needs the caller's checks, which is then still unread.
         /// </summary>
         private static bool DecodeFast(
@@ -195,7 +196,7 @@ namespace TurboHTTP.WebSocket
                 }
 
                 int entry = literalTable[(int)bits & HuffmanTable.FastMask];
-                if (entry == 0)
+                if (entry == 0 && (entry = literals.LongCode((int)bits)) == 0)
                     break;
 
                 int used = entry & HuffmanTable.CodeLengthMask;
@@ -205,6 +206,20 @@ namespace TurboHTTP.WebSocket
                     array[written++] = (byte)(entry >> HuffmanTable.ValueShift);
                     bits >>= used;
                     bitCount -= used;
+
+                    // The loaded bits usually hold more literals.
+                    while (bitCount >= HuffmanTable.FastBits && written < end)
+                    {
+                        entry = literalTable[(int)bits & HuffmanTable.FastMask];
+                        if (entry == 0 || (entry & HuffmanTable.KindMask) != HuffmanTable.LiteralKind)
+                            break;
+
+                        array[written++] = (byte)(entry >> HuffmanTable.ValueShift);
+                        used = entry & HuffmanTable.CodeLengthMask;
+                        bits >>= used;
+                        bitCount -= used;
+                    }
+
                     continue;
                 }
 
@@ -226,6 +241,8 @@ namespace TurboHTTP.WebSocket
                 used += extraBits;
 
                 entry = distanceTable[(int)rest & HuffmanTable.FastMask];
+                if (entry == 0)
+                    entry = distances.LongCode((int)rest);
                 if ((entry & HuffmanTable.KindMask) != HuffmanTable.BaseKind)
                     break;
 
@@ -406,10 +423,10 @@ namespace TurboHTTP.WebSocket
             public const int EndOfBlockKind = 0x200;
             public const int InvalidKind = 0x300;
             public const int ValueShift = 16;
+            public const int FastBits = 9;
             public const int FastMask = (1 << FastBits) - 1;
 
             private const int MaxBits = 15;
-            private const int FastBits = 9;
             private const int ExtraBitsShift = 4;
 
             /// <summary>The entries of the codes of at most FastBits bits, by the next input bits; 0 for the others.</summary>
@@ -491,32 +508,37 @@ namespace TurboHTTP.WebSocket
             {
                 int bits = input.Peek(MaxBits);
                 int entry = Fast[bits & FastMask];
-                if (entry != 0)
-                {
-                    input.Skip(entry & CodeLengthMask);
-                    return entry;
-                }
+                if (entry == 0 && (entry = LongCode(bits)) == 0)
+                    throw new InvalidDataException("Invalid DEFLATE code.");
 
+                input.Skip(entry & CodeLengthMask);
+                return entry;
+            }
+
+            /// <summary>
+            /// The entry of the code at the start of <paramref name="bits"/>, for one <see cref="Fast"/> does not have;
+            /// 0 if there is none.
+            /// </summary>
+            public int LongCode(int bits)
+            {
+                ushort[] counts = _count;
                 int code = 0;
                 int first = 0;
                 int index = 0;
-                for (int length = 1; length <= MaxBits; length++)
+                for (int length = 1; length < counts.Length; length++)
                 {
                     code |= bits & 1;
                     bits >>= 1;
-                    int count = _count[length];
+                    int count = counts[length];
                     if (code - first < count)
-                    {
-                        input.Skip(length);
-                        return _entries[_symbols[index + code - first]];
-                    }
+                        return _entries[_symbols[index + code - first]] | length;
 
                     index += count;
                     first = (first + count) << 1;
                     code <<= 1;
                 }
 
-                throw new InvalidDataException("Invalid DEFLATE code.");
+                return 0;
             }
         }
 
