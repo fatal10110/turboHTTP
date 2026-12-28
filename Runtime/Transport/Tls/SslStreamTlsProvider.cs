@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Net.Security;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Security.Authentication;
 using System.Security.Cryptography.X509Certificates;
 using System.Threading;
@@ -26,8 +27,9 @@ namespace TurboHTTP.Transport.Tls
     /// ALPN is a negotiation (RFC 7301): when the caller also offers "http/1.1", a runtime
     /// without ALPN performs a plain handshake and reports no negotiated protocol (HTTP/1.1).
     /// Only a request that cannot fall back to HTTP/1.1 (e.g. "h2" alone) fails without ALPN.
-    /// The protocol version is OS-negotiated (<see cref="HandshakeProtocols"/>) and anything
-    /// below TLS 1.2 is rejected after the handshake.
+    /// The offered protocol versions depend on the runtime (<see cref="HandshakeProtocols"/>):
+    /// TLS 1.2 and 1.3 on .NET (CoreCLR), the choice of the TLS stack on Unity's Mono and IL2CPP.
+    /// Everywhere, a negotiated version below TLS 1.2 is rejected after the handshake.
     /// </summary>
     /// <remarks>
     /// TLS closure (#926): the returned stream is the SslStream itself, which reports a TCP close
@@ -43,13 +45,15 @@ namespace TurboHTTP.Transport.Tls
     {
         private const string Http11Protocol = AlpnProtocols.Http11;
 
+        // SslProtocols.Tls13 by value: the member is missing from older target profiles.
+        private const SslProtocols Tls13 = (SslProtocols)0x3000;
+
         /// <summary>
-        /// Protocol versions passed to the handshake: <see cref="SslProtocols.None"/> lets the
-        /// runtime TLS stack (UnityTls on Unity) pick its version without enabling flag bits
-        /// an older runtime may not recognize; no TLS 1.3 support is claimed. The TLS 1.2 floor is enforced after the handshake
-        /// by <see cref="EnsureMinimumTlsVersion"/>.
+        /// Protocol versions passed to every handshake, chosen once per process by
+        /// <see cref="SelectHandshakeProtocols"/>. The TLS 1.2 floor is also enforced after the
+        /// handshake by <see cref="EnsureMinimumTlsVersion"/>.
         /// </summary>
-        internal const SslProtocols HandshakeProtocols = SslProtocols.None;
+        internal static readonly SslProtocols HandshakeProtocols = DetectHandshakeProtocols();
 
         private static readonly string[] EmptyAlpnProtocols = Array.Empty<string>();
         public static readonly SslStreamTlsProvider Instance = new();
@@ -119,6 +123,52 @@ namespace TurboHTTP.Transport.Tls
         static SslStreamTlsProvider()
         {
             _alpnSupported = ProbeAlpnOptions() && ProbeNegotiatedProtocol();
+        }
+
+        // Part of the type initializer, so it must not throw: an unknown runtime gets None.
+        private static SslProtocols DetectHandshakeProtocols()
+        {
+#if ENABLE_IL2CPP && !UNITY_EDITOR
+            // UnityTls, whatever class library the player is built with.
+            return SslProtocols.None;
+#else
+            try
+            {
+                return SelectHandshakeProtocols(RuntimeInformation.FrameworkDescription);
+            }
+            catch (Exception)
+            {
+                return SslProtocols.None;
+            }
+#endif
+        }
+
+        /// <summary>
+        /// The versions to offer on the runtime that <paramref name="frameworkDescription"/>
+        /// (<see cref="RuntimeInformation.FrameworkDescription"/>) names.
+        /// <para>
+        /// .NET 5 and newer (".NET" plus a version): TLS 1.2 and 1.3. With
+        /// <see cref="SslProtocols.None"/> the operating system decides, and Schannel may still
+        /// offer TLS 1.1 (#1996), which a client must not negotiate (RFC 8996 section 5). An
+        /// operating system without TLS 1.3 then offers TLS 1.2 only; the flag does not fail there.
+        /// </para>
+        /// <para>
+        /// Everything else, Unity's Mono included: <see cref="SslProtocols.None"/>, because its TLS
+        /// stack (UnityTls) may not know the TLS 1.3 flag. The stack picks the version, and only
+        /// <see cref="EnsureMinimumTlsVersion"/> enforces the floor.
+        /// </para>
+        /// </summary>
+        internal static SslProtocols SelectHandshakeProtocols(string frameworkDescription)
+        {
+            // .NET drops the version when its core library carries none. ".NET Framework", ".NET Core"
+            // and ".NET Native" are older runtimes and have a letter where the version would be.
+            const string prefix = ".NET ";
+            bool isDotNet = string.Equals(frameworkDescription, ".NET", StringComparison.Ordinal) ||
+                (frameworkDescription != null &&
+                 frameworkDescription.Length > prefix.Length &&
+                 frameworkDescription.StartsWith(prefix, StringComparison.Ordinal) &&
+                 frameworkDescription[prefix.Length] >= '0' && frameworkDescription[prefix.Length] <= '9');
+            return isDotNet ? SslProtocols.Tls12 | Tls13 : SslProtocols.None;
         }
 
         // A type initializer must never throw: any failure only means "no ALPN" (HTTP/1.1 fallback,
@@ -314,7 +364,7 @@ namespace TurboHTTP.Transport.Tls
                     throw TlsHandshakeTimeout.Create(_handshakeTimeoutMillis, ex);
                 }
 
-                // TLS 1.2 floor: the handshake let the OS choose the version, so verify it here.
+                // TLS 1.2 floor: where HandshakeProtocols is None the TLS stack chose the version.
                 // Throws inside the try so the catch below disposes the SslStream.
                 var negotiatedProtocol = sslStream.SslProtocol;
                 EnsureMinimumTlsVersion(negotiatedProtocol);
@@ -438,7 +488,7 @@ namespace TurboHTTP.Transport.Tls
 
         /// <summary>
         /// Client options for an ALPN handshake: <paramref name="host"/> as target host, the
-        /// OS-negotiated <see cref="HandshakeProtocols"/>, and one
+        /// versions of <see cref="HandshakeProtocols"/>, and one
         /// <see cref="SslApplicationProtocol"/> per offered protocol in offer order (RFC 7301
         /// section 3.1: the client lists, the server picks). Names other than "h2" and "http/1.1"
         /// are offered as their UTF-8 bytes (#927), as the BouncyCastle provider does; a name the

@@ -11,8 +11,8 @@ using TurboHTTP.Transport.Tls;
 namespace TurboHTTP.Tests.Transport.Tls
 {
     /// <summary>
-    /// SslStream provider: ALPN is optional when http/1.1 is offered (RFC 7301), the handshake
-    /// lets the OS negotiate the version (SslProtocols.None) and TLS below 1.2 is rejected.
+    /// SslStream provider: ALPN is optional when http/1.1 is offered (RFC 7301) and TLS below 1.2
+    /// is rejected after the handshake. The offered versions: <see cref="SslStreamOfferedVersionsTests"/>.
     /// </summary>
     [TestFixture]
     public class SslStreamTlsProviderFailClosedTests
@@ -21,12 +21,6 @@ namespace TurboHTTP.Tests.Transport.Tls
 
         // TLS 1.3 without the SslProtocols.Tls13 member (absent from older target profiles).
         private static SslProtocols Tls13Value => (SslProtocols)((int)SslProtocols.Tls12 << 2);
-
-        [Test]
-        public void HandshakeProtocols_IsOsNegotiatedNone()
-        {
-            Assert.AreEqual(SslProtocols.None, SslStreamTlsProvider.HandshakeProtocols);
-        }
 
         [Test]
         public void EnsureMinimumTlsVersion_AcceptsTls12AndTls13()

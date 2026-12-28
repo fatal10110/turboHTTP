@@ -40,9 +40,10 @@ namespace TurboHTTP.Tests.Transport.Tls
     /// BouncyCastle: <c>TurboTlsAuthentication.NotifyServerCertificate</c> returning before
     /// <c>ValidateLeaf</c> and <c>ServerCertificateVerifier.Verify</c>. SslStream and Auto:
     /// <c>SslStreamTlsProvider.ValidateServerCertificate</c> returning <c>true</c>. Exceptions: the
-    /// BouncyCastle <see cref="ServerBelowTls12_IsCertificateError"/> case, a protocol verdict that
-    /// no certificate hook changes (Unity's SslStream continues a TLS 1.1 handshake to the
-    /// certificate, so its case does fail under the mutation), and the SslStream/Auto
+    /// <see cref="ServerBelowTls12_IsNonRetryableNegotiationFailure"/> cases of a client that does not
+    /// offer TLS 1.1 (BouncyCastle, and SslStream on .NET), a protocol verdict that no certificate hook
+    /// changes (the SslStream of Unity's Mono continued a TLS 1.1 handshake to the certificate, so its
+    /// case did fail under the mutation), and the SslStream/Auto
     /// <c>ip-host-without-ip-san</c> case, which the provider's own post-handshake check
     /// (<c>SubjectAltNameIpAddresses</c>) also rejects. The check was performed for #113 and is recorded in
     /// <c>Development~/docs/implementation-journal/2026-11-tls-interop-suite.md</c>; repeat it when
@@ -239,11 +240,14 @@ namespace TurboHTTP.Tests.Transport.Tls
         /// Reads the ClientHello record and answers as a server that cannot speak TLS 1.2: one TLS 1.1
         /// record (version 0x0302) with ServerHello (legacy version 0x0302, no supported_versions,
         /// TLS_RSA_WITH_AES_128_CBC_SHA), Certificate and ServerHelloDone. RFC 8996 and RFC 8446
-        /// 4.2.1: a client that offers only TLS 1.2 and 1.3 aborts with protocol_version at the
-        /// ServerHello (BouncyCastle does). A platform SslStream that still accepts TLS 1.1 goes on
-        /// to the certificate, which it does not trust, and the provider's TLS 1.2 floor
-        /// (<c>EnsureMinimumTlsVersion</c>) stands behind that; either way the handshake fails as a
-        /// certificate error, without the server having to finish a TLS 1.1 handshake.
+        /// 4.2.1: a client that offers only TLS 1.2 and 1.3 aborts at the ServerHello, so the server
+        /// never has to finish a TLS 1.1 handshake. BouncyCastle does so, and SslStream on .NET, where
+        /// the provider offers those two versions explicitly. On Unity's Mono and IL2CPP the TLS stack
+        /// picks the versions (<c>SslStreamTlsProvider.HandshakeProtocols</c> is None): one that accepts
+        /// TLS 1.1 reads on, so the flight goes as far as a server can without the client's keys. The
+        /// flight does not end every such handshake: Schannel, when it offered TLS 1.1, sent its
+        /// ClientKeyExchange before any certificate verdict and then waited for this server until the
+        /// timeout (#1996).
         /// </summary>
         private static void AnswerAsTls11Server(Stream stream, byte[] leafDer)
         {
