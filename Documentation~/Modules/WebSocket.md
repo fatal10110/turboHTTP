@@ -418,7 +418,8 @@ not yet device-verified on IL2CPP (#104, #99).
 Per-Message Deflate (`permessage-deflate`, RFC 7692) is opt-in and **experimental**: its verification
 gates are still open (issue #104), so treat it as unvalidated for production traffic until they close.
 Compression is verified only in the Editor on Mono, where the managed `SyncFlushDeflater` compresses
-outgoing messages (#295); it is not yet device-verified on IL2CPP.
+outgoing messages (#295); it is not yet device-verified on IL2CPP. Context takeover (below), and the changes
+it made to that encoder, have been tested on .NET 8 only, not on Unity (#1097).
 
 ```csharp
 using TurboHTTP.WebSocket;
@@ -433,19 +434,40 @@ may be set before or after `WithCompression`. An extension you construct yoursel
 message that cannot be decompressed fails the connection with close code 1007
 (`WebSocketError.DecompressionFailed`).
 
-The client offers `server_no_context_takeover` and requires it in the server's response, because
-incoming messages are inflated without keeping context between messages. It never offers
-`client_max_window_bits` (outgoing compression always uses a 15-bit window), so a response that sets
-it is rejected. `PerMessageDeflateOptions` therefore only accepts `serverNoContextTakeover: true` and
-`clientMaxWindowBits: 15`.
+By default the client offers `server_no_context_takeover` and requires it in the server's response, and offers
+`client_no_context_takeover`: every message is compressed on its own. For many small messages that resemble each
+other, allow context takeover (RFC 7692 section 7.1.1):
+
+```csharp
+var options = new WebSocketConnectionOptions().WithCompression(new PerMessageDeflateOptions(
+    clientNoContextTakeover: false,   // keep the window for outgoing messages
+    serverNoContextTakeover: false,   // let the server keep its window
+    compressionThreshold: 0));        // the default, 128 bytes, would send smaller messages uncompressed
+```
+
+A message may then refer to the last 32 KB of earlier ones: JSON updates of about 94 bytes that differ only in
+their numbers take about 15 bytes each instead of 84 (100 messages, measured on .NET 8). The server can still
+decline either direction in its response. The cost:
+
+- Each open connection holds about 224 KB for outbound and 36 KB for inbound messages, from the first compressed
+  message in that direction until it closes (measured on .NET 8).
+- Large messages that do not resemble each other can get bigger than without context takeover: the built-in
+  encoder that keeps the outbound window uses fixed Huffman codes (100 KB of JSON: 30.5 KB instead of 20.3 KB,
+  measured on .NET 8).
+- With `wss://`, the length of a compressed message can reveal whether it repeats earlier ones (RFC 7692
+  section 8, the CRIME attack). Do not allow context takeover where one connection carries both secrets and text
+  an attacker can choose.
+
+The client never offers `client_max_window_bits` (outgoing compression always uses a 15-bit window), so a
+response that sets it is rejected and `PerMessageDeflateOptions` only accepts `clientMaxWindowBits: 15`.
 
 When the server's response does not include `client_no_context_takeover`, the server may keep one
 inflater for all client messages (RFC 7692 section 7.2.2). Every compressed client message therefore
 ends at a sync flush (RFC 7692 section 7.2.1), so such a server can keep its inflater. On runtimes
 whose `DeflateStream` cannot write a sync flush (Unity Mono, and IL2CPP with the same class libraries
 expected to behave the same), a built-in managed encoder with fixed Huffman codes compresses those
-messages instead; its ratio is somewhat lower than `DeflateStream`'s. Incoming messages are always
-decompressed.
+messages instead; its ratio is somewhat lower than `DeflateStream`'s. When the outbound window is kept,
+this encoder compresses all outgoing messages, on every runtime. Incoming messages are always decompressed.
 
 `PerMessageDeflateOptions.CompressionLevel` (0 to 9) uses one scheme for both outbound encoders: 0 means no compression (stored blocks), 1-3 means fastest (a match-chain length of 8 on the managed sync-flush encoder) and 4-9 means optimal (a chain of 32). The same level therefore means the same effort whichever encoder a message takes.
 

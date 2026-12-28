@@ -212,7 +212,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   optimized .NET 8 build, not on Mono or IL2CPP; 1.1.1 was not measured.
 - A warm HTTP/1.1 request (direct, reused connection, no retry) allocates about 1,100 to 1,250 bytes less than
   just before this change (#120). Measured with `Tools~/bench` on loopback with an optimized .NET (CoreCLR) build,
-  not on Mono, IL2CPP or a device.
+  not on Mono, IL2CPP or a device. A further step, measured the same way against the build just before it, takes
+  about 750 to 820 bytes more off a buffered 1 KB GET or POST on a reused connection (#120).
+- On .NET (the experimental CoreCLR backend of Unity 6.7), `SslStream` connections offer TLS 1.2 and 1.3 by name.
+  Before, the operating system chose (`SslProtocols.None`), and a Windows machine could still offer TLS 1.1
+  (#1996). On Linux, a `MinProtocol` or `MaxProtocol` in `openssl.cnf` no longer narrows this offer. Mono and
+  IL2CPP are unchanged. Tested with .NET 8 on Linux, not on Unity 6.7, Windows or macOS.
+- WebSocket: `new PerMessageDeflateOptions(clientNoContextTakeover: false)` now keeps the compression window
+  between outgoing messages; before, each message was still compressed on its own. It changes the bytes sent and
+  holds about 224 KB per connection (measured on .NET 8), unless the server's response has
+  `client_no_context_takeover` (#1097).
 - BouncyCastle TLS: certificate verification no longer blocks a thread-pool thread (#923). The effect on Android
   has not been measured on a device.
 - Windows with `TlsBackend.BouncyCastle`: when no installed root matches, certificate verification lets Windows
@@ -227,6 +236,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `BackgroundBudgetMilliseconds` sets when a paused app's requests expire.
 
 ### Added
+- WebSocket: permessage-deflate can keep its window between messages (context takeover):
+  `PerMessageDeflateOptions` with `clientNoContextTakeover: false` and/or `serverNoContextTakeover: false`, which
+  the constructor rejected before. Experimental, like the rest of permessage-deflate, and not yet run on Unity
+  (#1097).
 - `Http2Options.Enabled` (default `true`) keeps a client on HTTP/1.1. A server that answers
   `HTTP_1_1_REQUIRED` moves its origin to HTTP/1.1, and the refused request is sent once more when that is safe.
 - `WebSocketConnectionOptions.DeliverPooledMessages` (default `false`): `OnMessage` gets the pooled message
