@@ -15,12 +15,38 @@ namespace TurboHTTP.WebSocket
     /// <remarks>
     /// Output is fixed-Huffman blocks (RFC 1951 section 3.2.6) with greedy LZ77 matching, or stored blocks
     /// when those are not larger, so a message grows by at most 5 bytes per 65535 plus one. Matches stay
-    /// inside the message and within the 32768-byte window a 15-bit inflater keeps (client_max_window_bits
-    /// is never offered). Work per position is bounded by the chain length the compression level picks;
-    /// all scratch arrays come from <see cref="ArrayPool{T}.Shared"/>; only the returned owner keeps one.
+    /// within the 32768-byte window a 15-bit inflater keeps (client_max_window_bits is never offered) and,
+    /// unless the caller passes a <see cref="Window"/>, inside the message. Work per position is bounded by
+    /// the chain length the compression level picks; scratch arrays come from
+    /// <see cref="ArrayPool{T}.Shared"/>, and only the returned owner keeps one.
     /// </remarks>
     internal static class SyncFlushDeflater
     {
+        /// <summary>
+        /// What one connection keeps between its outbound messages with context takeover (RFC 7692 section 7.2.1): the
+        /// last 32768 bytes it compressed and the match tables over them, about 224 KB. Not thread-safe.
+        /// </summary>
+        internal sealed class Window
+        {
+            internal readonly DeflateHistory History = new DeflateHistory();
+            internal readonly int[] Head = new int[1 << MaxWindowBits];
+            internal readonly ushort[] Previous = new ushort[1 << MaxWindowBits];
+
+            // Offset of the next message's first byte in the stream of all messages; the tables hold such offsets.
+            internal int Position;
+
+            internal Window() => Clear();
+
+            /// <summary>Later messages refer to nothing before them.</summary>
+            internal void Clear()
+            {
+                // Previous is only read at offsets reached from Head.
+                Head.AsSpan().Fill(-1);
+                History.Clear();
+                Position = 0;
+            }
+        }
+
         internal const int MaxDistance = 32768;
         internal const int MaxStoredBlockLength = 65535;
 
@@ -31,24 +57,24 @@ namespace TurboHTTP.WebSocket
         private const int EndOfBlock = 256;
         private const int OutputSlack = 8;
 
-        private static readonly ushort[] LengthBase =
+        internal static readonly ushort[] LengthBase =
         {
             3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131,
             163, 195, 227, 258,
         };
 
-        private static readonly byte[] LengthExtraBits =
+        internal static readonly byte[] LengthExtraBits =
         {
             0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
         };
 
-        private static readonly ushort[] DistanceBase =
+        internal static readonly ushort[] DistanceBase =
         {
             1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049,
             3073, 4097, 6145, 8193, 12289, 16385, 24577,
         };
 
-        private static readonly byte[] DistanceExtraBits =
+        internal static readonly byte[] DistanceExtraBits =
         {
             0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13,
         };
@@ -72,7 +98,15 @@ namespace TurboHTTP.WebSocket
         /// (<see cref="PerMessageDeflateExtension.MapCompressionLevel"/>): 0 writes stored blocks only, 1-3 and
         /// 4-9 search match chains of <see cref="MaxChainLength"/>.
         /// </param>
-        public static ArrayPoolMemoryOwner<byte> Compress(ReadOnlySpan<byte> input, int compressionLevel)
+        /// <param name="window">
+        /// Null: the message refers to nothing before it. Otherwise it may refer to the messages compressed with this
+        /// window, and becomes part of it: every message must reach the peer in this order. After an exception the
+        /// window is unusable.
+        /// </param>
+        public static ArrayPoolMemoryOwner<byte> Compress(
+            ReadOnlySpan<byte> input,
+            int compressionLevel,
+            Window window = null)
         {
             int storedLength = StoredLength(input.Length);
             byte[] output = ByteArrayPool.Rent(storedLength + OutputSlack);
@@ -81,7 +115,12 @@ namespace TurboHTTP.WebSocket
                 int written = -1;
                 int maxChainLength = MaxChainLength(compressionLevel);
                 if (maxChainLength > 0 && input.Length > 0)
-                    written = EncodeFixedHuffman(input, output, storedLength, maxChainLength);
+                {
+                    written = window == null
+                        ? EncodeAlone(input, output, storedLength, maxChainLength)
+                        : EncodeAfter(window, input, output, storedLength, maxChainLength);
+                }
+
                 if (written < 0)
                     written = EncodeStored(input, output);
 
@@ -157,117 +196,195 @@ namespace TurboHTTP.WebSocket
             return position;
         }
 
-        /// <summary>
-        /// Writes one fixed-Huffman block and the sync flush. Returns -1 once the output would not be
-        /// smaller than <paramref name="limit"/> (the stored encoding), so the caller writes that instead.
-        /// </summary>
-        private static int EncodeFixedHuffman(ReadOnlySpan<byte> input, byte[] output, int limit, int maxChainLength)
+        /// <summary><see cref="EncodeFixedHuffman"/> for a message that refers to nothing before it.</summary>
+        private static int EncodeAlone(ReadOnlySpan<byte> input, byte[] output, int limit, int maxChainLength)
         {
-            int length = input.Length;
             int windowBits = MinWindowBits;
-            while (windowBits < MaxWindowBits && (1 << windowBits) < length)
+            while (windowBits < MaxWindowBits && (1 << windowBits) < input.Length)
                 windowBits++;
 
             int tableSize = 1 << windowBits;
-            int windowMask = tableSize - 1;
-            int hashShift = 32 - windowBits;
-
             int[] head = ArrayPool<int>.Shared.Rent(tableSize);
-            int[] previous = ArrayPool<int>.Shared.Rent(tableSize);
+            ushort[] previous = ArrayPool<ushort>.Shared.Rent(tableSize);
             try
             {
                 head.AsSpan(0, tableSize).Fill(-1);
-
-                var writer = new BitWriter(output);
-
-                // BFINAL=0, BTYPE=01 (fixed Huffman).
-                writer.Write(0b010, 3);
-
-                int position = 0;
-                while (position < length)
-                {
-                    int bestLength = 0;
-                    int bestDistance = 0;
-
-                    if (position + MinMatch <= length)
-                    {
-                        int hash = Hash(input, position, hashShift);
-                        int maxLength = Math.Min(MaxMatch, length - position);
-                        int candidate = head[hash];
-                        int chain = maxChainLength;
-
-                        while (candidate >= 0 && chain-- > 0)
-                        {
-                            int distance = position - candidate;
-                            if (distance > MaxDistance)
-                                break;
-
-                            // bestLength < maxLength here, so both indexes are inside the input.
-                            if (input[candidate + bestLength] == input[position + bestLength])
-                            {
-                                int matchLength = 0;
-                                while (matchLength < maxLength && input[candidate + matchLength] == input[position + matchLength])
-                                    matchLength++;
-
-                                if (matchLength > bestLength)
-                                {
-                                    bestLength = matchLength;
-                                    bestDistance = distance;
-                                    if (matchLength == maxLength)
-                                        break;
-                                }
-                            }
-
-                            // Chains only go back in the input; a slot reused by a newer position ends it.
-                            int next = previous[candidate & windowMask];
-                            if (next >= candidate)
-                                break;
-                            candidate = next;
-                        }
-
-                        previous[position & windowMask] = head[hash];
-                        head[hash] = position;
-                    }
-
-                    if (bestLength >= MinMatch)
-                    {
-                        writer.WriteMatch(bestLength, bestDistance);
-
-                        int end = position + bestLength;
-                        for (int inserted = position + 1; inserted < end && inserted + MinMatch <= length; inserted++)
-                        {
-                            int hash = Hash(input, inserted, hashShift);
-                            previous[inserted & windowMask] = head[hash];
-                            head[hash] = inserted;
-                        }
-
-                        position = end;
-                    }
-                    else
-                    {
-                        writer.WriteLiteral(input[position]);
-                        position++;
-                    }
-
-                    // One token adds at most 31 bits, so the output never passes limit + OutputSlack.
-                    if (writer.Position >= limit)
-                        return -1;
-                }
-
-                writer.Write(LiteralCodes[EndOfBlock], LiteralCodeLengths[EndOfBlock]);
-
-                // The sync flush: an empty stored block (BFINAL=0, BTYPE=00) padded to the byte boundary;
-                // its LEN/NLEN (00 00 FF FF) is never written (RFC 7692 section 7.2.1 step 3).
-                writer.Write(0, 3);
-                writer.AlignToByte();
-
-                return writer.Position >= limit ? -1 : writer.Position;
+                return EncodeFixedHuffman(input, 0, 0, head, previous, windowBits, output, limit, maxChainLength);
             }
             finally
             {
                 ArrayPool<int>.Shared.Return(head);
-                ArrayPool<int>.Shared.Return(previous);
+                ArrayPool<ushort>.Shared.Return(previous);
             }
+        }
+
+        /// <summary><see cref="EncodeFixedHuffman"/> for the message after those in <paramref name="window"/>.</summary>
+        private static int EncodeAfter(
+            Window window,
+            ReadOnlySpan<byte> input,
+            byte[] output,
+            int limit,
+            int maxChainLength)
+        {
+            // The offsets are ints: start over long before they overflow. StoredLength bounds one message below this.
+            if (input.Length > int.MaxValue - MaxDistance - window.Position)
+                window.Clear();
+
+            ReadOnlySpan<byte> history = window.History.Bytes;
+            byte[] data = ByteArrayPool.Rent(history.Length + input.Length);
+            try
+            {
+                history.CopyTo(data);
+                input.CopyTo(data.AsSpan(history.Length));
+                int written = EncodeFixedHuffman(
+                    new ReadOnlySpan<byte>(data, 0, history.Length + input.Length),
+                    history.Length,
+                    window.Position - history.Length,
+                    window.Head,
+                    window.Previous,
+                    MaxWindowBits,
+                    output,
+                    limit,
+                    maxChainLength);
+
+                // The peer's window holds the message whichever block type carries it.
+                window.History.Append(input);
+                window.Position += input.Length;
+                return written;
+            }
+            finally
+            {
+                ByteArrayPool.Return(data);
+            }
+        }
+
+        /// <summary>
+        /// Writes <paramref name="data"/> from <paramref name="start"/> on as one fixed-Huffman block and the sync
+        /// flush; the bytes before it are only matched against. Returns -1 once the output would not be
+        /// smaller than <paramref name="limit"/> (the stored encoding), so the caller writes that instead.
+        /// </summary>
+        /// <param name="data">The history and the message.</param>
+        /// <param name="start">Where the message starts in <paramref name="data"/>.</param>
+        /// <param name="origin">Added to an index in <paramref name="data"/> it gives the offset the tables hold.</param>
+        /// <param name="head">The newest offset of each hash, or a value below <paramref name="origin"/>.</param>
+        /// <param name="previous">For an offset, how far back the one before it with the same hash is; 0 for none.</param>
+        /// <param name="windowBits">Base-2 logarithm of the tables' size.</param>
+        /// <param name="output">Receives the block from index 0.</param>
+        /// <param name="limit">Length of the stored encoding.</param>
+        /// <param name="maxChainLength">Matches tried per position.</param>
+        private static int EncodeFixedHuffman(
+            ReadOnlySpan<byte> data,
+            int start,
+            int origin,
+            int[] head,
+            ushort[] previous,
+            int windowBits,
+            byte[] output,
+            int limit,
+            int maxChainLength)
+        {
+            int length = data.Length;
+            int windowMask = (1 << windowBits) - 1;
+            int hashShift = 32 - windowBits;
+            var writer = new BitWriter(output);
+
+            // BFINAL=0, BTYPE=01 (fixed Huffman).
+            writer.Write(0b010, 3);
+
+            int position = start;
+            while (position < length)
+            {
+                int bestLength = 0;
+                int bestDistance = 0;
+
+                if (position + MinMatch <= length)
+                {
+                    int maxLength = Math.Min(MaxMatch, length - position);
+                    int candidate = head[Hash(data, position, hashShift)] - origin;
+                    int chain = maxChainLength;
+
+                    while (candidate >= 0 && chain-- > 0)
+                    {
+                        int distance = position - candidate;
+                        if (distance > MaxDistance)
+                            break;
+
+                        // bestLength < maxLength here, so both indexes are inside the data.
+                        if (data[candidate + bestLength] == data[position + bestLength])
+                        {
+                            int matchLength = 0;
+                            while (matchLength < maxLength && data[candidate + matchLength] == data[position + matchLength])
+                                matchLength++;
+
+                            if (matchLength > bestLength)
+                            {
+                                bestLength = matchLength;
+                                bestDistance = distance;
+                                if (matchLength == maxLength)
+                                    break;
+                            }
+                        }
+
+                        // The slot is the candidate's own: only an offset 32768 later reuses it, and then the
+                        // candidate was too far back above.
+                        int back = previous[(origin + candidate) & windowMask];
+                        if (back == 0)
+                            break;
+                        candidate -= back;
+                    }
+
+                    Insert(data, position, origin, head, previous, windowMask, hashShift);
+                }
+
+                if (bestLength >= MinMatch)
+                {
+                    writer.WriteMatch(bestLength, bestDistance);
+
+                    int end = position + bestLength;
+                    for (int inserted = position + 1; inserted < end && inserted + MinMatch <= length; inserted++)
+                        Insert(data, inserted, origin, head, previous, windowMask, hashShift);
+
+                    position = end;
+                }
+                else
+                {
+                    writer.WriteLiteral(data[position]);
+                    position++;
+                }
+
+                // One token adds at most 31 bits, so the output never passes limit + OutputSlack.
+                if (writer.Position >= limit)
+                    return -1;
+            }
+
+            writer.Write(LiteralCodes[EndOfBlock], LiteralCodeLengths[EndOfBlock]);
+
+            // The sync flush: an empty stored block (BFINAL=0, BTYPE=00) padded to the byte boundary;
+            // its LEN/NLEN (00 00 FF FF) is never written (RFC 7692 section 7.2.1 step 3).
+            writer.Write(0, 3);
+            writer.AlignToByte();
+
+            return writer.Position >= limit ? -1 : writer.Position;
+        }
+
+        /// <summary>Makes the three bytes at <paramref name="position"/> the newest entry of their hash chain.</summary>
+        private static void Insert(
+            ReadOnlySpan<byte> data,
+            int position,
+            int origin,
+            int[] head,
+            ushort[] previous,
+            int windowMask,
+            int hashShift)
+        {
+            int hash = Hash(data, position, hashShift);
+            int offset = origin + position;
+            int before = head[hash];
+
+            // An entry further back than the window is out of reach for this offset and all later ones.
+            int back = before < 0 ? 0 : offset - before;
+            previous[offset & windowMask] = back > MaxDistance ? (ushort)0 : (ushort)back;
+            head[hash] = offset;
         }
 
         private static int Hash(ReadOnlySpan<byte> input, int position, int hashShift)
@@ -282,7 +399,7 @@ namespace TurboHTTP.WebSocket
             return value < 256 ? DistanceIndex[value] : DistanceIndex[256 + (value >> 7)];
         }
 
-        private static int Reverse(int code, int bitCount)
+        internal static int Reverse(int code, int bitCount)
         {
             int reversed = 0;
             for (int i = 0; i < bitCount; i++)

@@ -74,10 +74,8 @@ namespace TurboHTTP.Tests.WebSocket
         }
 
         [Test]
-        public void DeflateOptions_RejectUnsupportedContextTakeoverAndClientWindow()
+        public void DeflateOptions_RejectUnsupportedClientWindow()
         {
-            Assert.Throws<ArgumentOutOfRangeException>(() =>
-                new PerMessageDeflateOptions(serverNoContextTakeover: false));
             Assert.Throws<ArgumentOutOfRangeException>(() =>
                 new PerMessageDeflateOptions(clientMaxWindowBits: 12));
             Assert.DoesNotThrow(() => new PerMessageDeflateOptions(serverMaxWindowBits: 10));
