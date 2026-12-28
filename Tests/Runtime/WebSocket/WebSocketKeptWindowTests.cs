@@ -298,6 +298,9 @@ namespace TurboHTTP.Tests.WebSocket
                         ex.Error,
                         Is.EqualTo(WebSocketError.DecompressionFailed)
                             .Or.EqualTo(WebSocketError.DecompressedMessageTooLarge));
+
+                    // The extension wraps every failure, so a fault inside the decoder shows only here.
+                    Assert.That(ex.InnerException, Is.Null.Or.InstanceOf<InvalidDataException>());
                 }
             }
         }

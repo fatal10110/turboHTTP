@@ -239,9 +239,11 @@ namespace TurboHTTP.Tools.Fuzz
                 ("rfc7692-hello", Blocks(Hex("f248cdc9c90700"))),
                 ("rfc7692-stored", Blocks(Hex("000500faff48656c6c6f00"))),
                 ("empty", Blocks(Hex("00"))),
+                // RFC 7692 Section 7.2.3.2: the second "Hello" refers back to the first (context takeover).
+                ("rfc7692-takeover", Blocks(Hex("f248cdc9c90700"), Hex("f200110000"))),
             };
 
-            // Messages compressed independently: the client negotiates server_no_context_takeover.
+            // Messages compressed independently, as after server_no_context_takeover.
             var messages = new List<byte[]>();
             foreach (var text in new[] { "Hello", "Hello, Hello, Hello world", new string('a', 300), "{\"k\":[1,2,3]}" })
             {
