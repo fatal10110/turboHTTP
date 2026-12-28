@@ -598,10 +598,8 @@ namespace TurboHTTP.Tests.Transport.Http2
                     Length = trailerBlock.Length
                 }, cts.Token);
 
-                var completed = await Task.WhenAny(responseTask, Task.Delay(1000, cts.Token));
-                Assert.AreSame(responseTask, completed);
-
-                var ex = await TestHelpers.AssertThrowsInstanceOfAsync<UHttpException>(async () => await responseTask);
+                var ex = await TestHelpers.AssertThrowsInstanceOfAsync<UHttpException>(
+                    async () => await WithWatchdog(responseTask, cts.Token));
                 Assert.AreEqual(UHttpErrorType.NetworkError, ex.HttpError.Type);
                 Assert.That(ex.Message, Does.Contain("without END_STREAM"));
                 Assert.IsTrue(conn.IsAlive);

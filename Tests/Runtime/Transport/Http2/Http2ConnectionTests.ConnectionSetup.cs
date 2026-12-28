@@ -259,7 +259,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                     cts.Token,
                     streamingOptions: new StreamingOptions
                     {
-                        ExpectContinueTimeoutMs = 500
+                        ExpectContinueTimeoutMs = 30000 // never ends in the test: its end would send the body
                     });
                 var serverCodec = new Http2FrameCodec(serverStream);
 
@@ -315,7 +315,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                     cts.Token,
                     streamingOptions: new StreamingOptions
                     {
-                        ExpectContinueTimeoutMs = 500
+                        ExpectContinueTimeoutMs = 30000 // never ends in the test: its end would send the body
                     });
                 var serverCodec = new Http2FrameCodec(serverStream);
 
@@ -413,7 +413,7 @@ namespace TurboHTTP.Tests.Transport.Http2
                     cts.Token,
                     streamingOptions: new StreamingOptions
                     {
-                        ExpectContinueTimeoutMs = 500
+                        ExpectContinueTimeoutMs = 30000 // never ends in the test: its end would send the body
                     });
                 var serverCodec = new Http2FrameCodec(serverStream);
 

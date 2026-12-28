@@ -30,6 +30,8 @@ namespace TurboHTTP.Tests.Transport.Http1
         // Guard only: never synchronizes a test.
         private static readonly TimeSpan Guard = TimeSpan.FromSeconds(20);
         private static readonly TimeSpan NeverFires = TimeSpan.FromMinutes(10);
+        // A request timeout that fires, but not before the request head reached the server on a loaded machine.
+        private static readonly TimeSpan HeadArrives = TimeSpan.FromSeconds(2);
 
         [Test]
         public void WhileTheBoundIsArmed_EachCauseKeepsItsErrorAndIsNotRetried([Values] Cause cause)
@@ -38,7 +40,7 @@ namespace TurboHTTP.Tests.Transport.Http1
             {
                 using var exchange = await WarmExchange.StartAsync(NeverFires);
 
-                var send = exchange.Send(cause, TimeSpan.FromMilliseconds(200));
+                var send = exchange.Send(cause, HeadArrives);
                 await ReadHeadAsync(exchange.First);
                 exchange.Trigger(cause);
 
@@ -54,7 +56,7 @@ namespace TurboHTTP.Tests.Transport.Http1
             {
                 using var exchange = await WarmExchange.StartAsync(TimeSpan.FromMilliseconds(100));
 
-                var send = exchange.Send(cause, TimeSpan.FromSeconds(2));
+                var send = exchange.Send(cause, HeadArrives);
                 await ReadHeadAsync(exchange.First); // silent, so the bound expires
                 using var retry = await exchange.AcceptAsync();
                 await ReadHeadAsync(retry);
@@ -73,7 +75,7 @@ namespace TurboHTTP.Tests.Transport.Http1
             {
                 using var exchange = await WarmExchange.StartAsync(NeverFires);
 
-                var send = exchange.Send(cause, TimeSpan.FromMilliseconds(500));
+                var send = exchange.Send(cause, HeadArrives);
                 await ReadHeadAsync(exchange.First);
                 await SendAsync(exchange.First, "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nab");
                 exchange.Trigger(cause);
