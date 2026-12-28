@@ -57,7 +57,7 @@ moduli 2048-8192 bits with e at most 64 bits, 32 KiB handshake-message cap.
 `TlsCertificateNameMatcher`),
 leaf EKU serverAuth, leaf validity, path validation outside BC (`ServerCertificateVerifier`, the
 OS verifier everywhere: Windows crypt32 and macOS SecTrust in the Editor and desktop players (#248),
-iOS SecTrust and Android `X509TrustManagerExtensions` on devices (#239); revocation and network
+iOS SecTrust and Android `X509TrustManagerExtensions` on devices (#239); revocation and AIA
 fetch off, any bridge failure rejects; Linux has no verifier and rejects every chain), then
 `TlsUtilities.CheckPeerSigAlgs` on the platform-built path.
 BC APIs it uses (all present in the current Lib, so no re-sync is needed now; the next strip must

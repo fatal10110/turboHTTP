@@ -126,8 +126,9 @@ namespace TurboHTTP.Transport.Tls
         internal const int MaxChainLength = 10;
 
         /// <summary>
-        /// Upper bound for any URL retrieval a chain engine is configured with (revocation and AIA
-        /// fetches are off in the platform verifiers). Well under
+        /// Bound for the URL retrievals a chain engine is configured with (revocation and AIA
+        /// fetches are off in the platform verifiers). Not documented to cover the root download of
+        /// <see cref="WindowsCertificateVerifier"/>. Well under
         /// <c>TurboTlsClient.DefaultHandshakeTimeoutMillis</c> (30 s).
         /// </summary>
         internal static readonly TimeSpan UrlRetrievalTimeout = TimeSpan.FromSeconds(5);

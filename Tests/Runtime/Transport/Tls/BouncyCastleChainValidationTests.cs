@@ -25,16 +25,19 @@ namespace TurboHTTP.Tests.Transport.Tls
         private static readonly TimeSpan Bound = TimeSpan.FromSeconds(20);
 
         private byte[][] _savedAnchors;
+        private NoWindowsRootDownloads _noRootDownloads;
 
         [SetUp]
         public void SetUp()
         {
             _savedAnchors = ServerCertificateVerifier.SnapshotTestTrustAnchors();
+            _noRootDownloads = new NoWindowsRootDownloads();
         }
 
         [TearDown]
         public void TearDown()
         {
+            _noRootDownloads?.Dispose();
             ServerCertificateVerifier.RestoreTestTrustAnchors(_savedAnchors);
         }
 
