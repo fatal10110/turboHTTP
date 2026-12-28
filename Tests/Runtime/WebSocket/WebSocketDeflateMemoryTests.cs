@@ -30,10 +30,11 @@ namespace TurboHTTP.Tests.WebSocket
         }
 
 #if NETCOREAPP
-        // Managed bytes one warm 100 KB message may allocate. What is left is the DeflateStream with its zlib handle
-        // objects, which .NET Standard 2.1 cannot reset, and the returned owner. Native zlib state is not counted.
+        // Managed bytes one warm 100 KB message may allocate. What is left outbound is the DeflateStream with its zlib
+        // handle objects, which .NET Standard 2.1 cannot reset, and the returned owner; native zlib state is not
+        // counted. Inbound it is the owner alone (#2021).
         private const int OutboundTarget = 512;
-        private const int InboundTarget = 512;
+        private const int InboundTarget = 64;
 
         [TestCase(NoTakeover)]
         [TestCase(ServerKeepsInflater)]

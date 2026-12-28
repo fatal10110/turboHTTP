@@ -14,7 +14,7 @@ namespace TurboHTTP.WebSocket
     /// differ only in their numbers take 15 bytes each instead of 84. <see cref="CompressionThreshold"/> must be low
     /// enough for them to be compressed at all.</para>
     /// <para>The cost is managed memory that each open connection holds from its first compressed message until it
-    /// closes: about 224 KB for the outbound direction and about 36 KB for the inbound one.</para>
+    /// closes: about 224 KB for the outbound direction and about 37 KB for the inbound one.</para>
     /// <para>With a secure transport, a shared window lets the length of a message reveal whether it repeats earlier
     /// ones (RFC 7692 section 8, the CRIME attack). Do not allow it where one connection carries both secrets and text
     /// an attacker can choose.</para>
@@ -129,7 +129,7 @@ namespace TurboHTTP.WebSocket
         /// <summary>
         /// Whether <c>server_no_context_takeover</c> is offered and required in the response (the default). False
         /// allows context takeover for inbound messages (RFC 7692 section 7.1.1.1): unless the response contains the
-        /// parameter, the connection keeps about 36 KB for its window. The size limit holds for each message as
+        /// parameter, the connection keeps about 37 KB for its window. The size limit holds for each message as
         /// without takeover. A message that fails to decompress fails the connection either way.
         /// </summary>
         public bool ServerNoContextTakeover { get; }

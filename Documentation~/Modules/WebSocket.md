@@ -419,7 +419,8 @@ Per-Message Deflate (`permessage-deflate`, RFC 7692) is opt-in and **experimenta
 gates are still open (issue #104), so treat it as unvalidated for production traffic until they close.
 Compression is verified only in the Editor on Mono, where the managed `SyncFlushDeflater` compresses
 outgoing messages (#295); it is not yet device-verified on IL2CPP. Context takeover (below), and the changes
-it made to that encoder, have been tested on .NET 8 only, not on Unity (#1097).
+it made to that encoder, have been tested on .NET 8 only, not on Unity (#1097). The same holds for the managed
+decoder that inflates every inbound message (#2021).
 
 ```csharp
 using TurboHTTP.WebSocket;
@@ -431,8 +432,8 @@ var strict = new WebSocketConnectionOptions().WithRequiredCompression();   // cl
 Inbound messages are decompressed up to the `MaxMessageSize` in effect when the connection opens, so it
 may be set before or after `WithCompression`. An extension you construct yourself
 (`new PerMessageDeflateExtension(options, maxMessageSize)`) keeps the limit you pass, unless it is above the connection's `MaxMessageSize`: it is then lowered to that, because the connection rejects a larger message anyway. A compressed
-message that cannot be decompressed fails the connection with close code 1007
-(`WebSocketError.DecompressionFailed`).
+message that cannot be decompressed, or that ends inside a DEFLATE block, fails the connection with close code 1007
+(`WebSocketError.DecompressionFailed`). A built-in managed decoder inflates inbound messages on every runtime.
 
 By default the client offers `server_no_context_takeover` and requires it in the server's response, and offers
 `client_no_context_takeover`: every message is compressed on its own. For many small messages that resemble each
@@ -451,7 +452,7 @@ A message may then refer to the last 32 KB of earlier ones: JSON updates of abou
 their numbers take about 15 bytes each instead of 84 (100 messages, measured on .NET 8). The server can still
 decline either direction in its response. The cost:
 
-- Each open connection holds about 224 KB for outbound and 36 KB for inbound messages, from the first compressed
+- Each open connection holds about 224 KB for outbound and 37 KB for inbound messages, from the first compressed
   message in that direction until it closes (measured on .NET 8).
 - Large messages that do not resemble each other can get bigger than without context takeover: the built-in
   encoder that keeps the outbound window uses fixed Huffman codes (100 KB of JSON: 30.5 KB instead of 20.3 KB,
