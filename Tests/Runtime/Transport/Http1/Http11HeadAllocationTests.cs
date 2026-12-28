@@ -87,7 +87,7 @@ namespace TurboHTTP.Tests.Transport.Http1
         private static void ParseHead(byte[] head)
         {
             using var stream = new MemoryStream(head);
-            var parse = Http11ResponseParser.ParseHeadAsync(stream, HttpMethod.GET, CancellationToken.None);
+            var parse = Http11ResponseParser.ParseHeadAsync(stream, HttpMethod.GET, CancellationToken.None).AsTask();
             Assert.IsTrue(parse.IsCompletedSuccessfully);
             parse.Result.Dispose();
         }
@@ -99,7 +99,7 @@ namespace TurboHTTP.Tests.Transport.Http1
             for (int i = 0; i < count; i++)
             {
                 streams[i] = new GatedStream(wire);
-                parses[i] = Http11ResponseParser.ParseHeadAsync(streams[i], HttpMethod.GET, CancellationToken.None);
+                parses[i] = Http11ResponseParser.ParseHeadAsync(streams[i], HttpMethod.GET, CancellationToken.None).AsTask();
             }
 
             // Every parse continues inline on this thread, so its allocations are counted here.

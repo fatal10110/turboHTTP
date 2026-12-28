@@ -184,7 +184,7 @@ namespace TurboHTTP.Tests.Transport.Http1
                 using var deadline = new RequestDeadline(
                     Timeout.InfiniteTimeSpan, caller.Token, CancellationToken.None);
 
-                var exchange = Http11Exchange.SendAsync(
+                var exchange = Http11ExchangeRunner.SendAsync(
                     stream,
                     new BufferedStreamReader(stream),
                     request,

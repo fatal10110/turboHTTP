@@ -122,7 +122,7 @@ namespace TurboHTTP.Transport.Http1
         /// takes the reader over and decodes the body. <paramref name="options"/> sets the head limits
         /// (#644); null applies their defaults.
         /// </summary>
-        internal static async Task<ParsedResponseHead> ParseHeadAsync(
+        internal static async ValueTask<ParsedResponseHead> ParseHeadAsync(
             Stream stream,
             HttpMethod requestMethod,
             CancellationToken ct,
@@ -152,7 +152,7 @@ namespace TurboHTTP.Transport.Http1
             }
         }
 
-        internal static async Task<ParsedResponseHead> ParseHeadAsync(
+        internal static async ValueTask<ParsedResponseHead> ParseHeadAsync(
             BufferedStreamReader reader,
             HttpMethod requestMethod,
             CancellationToken ct,

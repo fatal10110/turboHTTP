@@ -344,7 +344,7 @@ namespace TurboHTTP.Tests.Transport.Http1
 
             try
             {
-                using var head = await Http11Exchange.SendAsync(
+                using var head = await Http11ExchangeRunner.SendAsync(
                     stream,
                     new BufferedStreamReader(stream),
                     request,

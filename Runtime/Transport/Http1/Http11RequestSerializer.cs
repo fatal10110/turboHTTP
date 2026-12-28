@@ -49,6 +49,12 @@ namespace TurboHTTP.Transport.Http1
         /// </summary>
         internal bool StoppedForEarlyResponse => Volatile.Read(ref _stoppedForEarlyResponse) != 0;
 
+        /// <summary>
+        /// The early final response check of an upload over TLS (#1470), or null. <see cref="Http11Exchange"/> sets
+        /// and reads it, one step after the other.
+        /// </summary>
+        internal Http11TlsEarlyResponseRead TlsEarlyResponse { get; set; }
+
         internal void MarkBodySourceFailed()
         {
             Interlocked.Exchange(ref _bodySourceFailed, 1);
@@ -663,10 +669,18 @@ namespace TurboHTTP.Transport.Http1
             headerWriter.Append(" HTTP/1.1\r\n");
 
             // 2. Host header, exactly one and first (RFC 9112 Section 3.2; #628).
-            var hostValue = ResolveHostValue(request, absoluteForm);
+            var callerHost = ResolveCallerHost(request, absoluteForm);
+            var hostValue = callerHost ?? HttpAuthority.HostFromUri(request.Uri);
             ValidateHeader("Host", hostValue);
             headerWriter.Append("Host: ");
             headerWriter.Append(hostValue);
+            if (callerHost == null && !HttpAuthority.IsDefaultPort(request.Uri))
+            {
+                // Written in place: HttpAuthority.FromUri builds two strings per request here (#120).
+                headerWriter.Append(':');
+                headerWriter.AppendLong(request.Uri.Port);
+            }
+
             headerWriter.Append("\r\n");
 
             // 3. User headers — framing headers are transport-owned in 22a; Host was written above.
@@ -1081,13 +1095,14 @@ namespace TurboHTTP.Transport.Http1
             HttpFieldValidator.ValidateField(name, value);
 
         /// <summary>
-        /// The one Host value of the request (RFC 9112 Section 3.2, #628). More than one caller value
+        /// The caller's Host value, or null when the request carries the URI's authority
+        /// (<see cref="HttpAuthority"/>; RFC 9112 Section 3.2, #628). More than one caller value
         /// is a request HTTP/1.1 cannot send, direct or proxied. An absolute-form request (forward
         /// proxy) carries the target URI's authority whatever single value the caller set, because
         /// the two must agree (RFC 9112 Section 3.2.2). Otherwise a single caller value overrides the
         /// URI authority (A-label IDN host, single-bracketed IPv6 literal, #46).
         /// </summary>
-        private static string ResolveHostValue(UHttpRequest request, bool absoluteForm)
+        private static string ResolveCallerHost(UHttpRequest request, bool absoluteForm)
         {
             if (request.Headers.Contains("Host"))
             {
@@ -1106,7 +1121,7 @@ namespace TurboHTTP.Transport.Http1
                     return values[0];
             }
 
-            return HttpAuthority.FromUri(request.Uri);
+            return null;
         }
 
         /// <summary>

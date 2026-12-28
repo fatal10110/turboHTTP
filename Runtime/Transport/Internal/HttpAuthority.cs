@@ -23,12 +23,14 @@ namespace TurboHTTP.Transport.Internal
             if (uri == null) throw new ArgumentNullException(nameof(uri));
 
             var host = HostFromUri(uri);
-            bool isDefaultPort = (uri.Scheme == "https" && uri.Port == 443)
-                              || (uri.Scheme == "http" && uri.Port == 80);
-            return isDefaultPort
+            return IsDefaultPort(uri)
                 ? host
                 : host + ":" + uri.Port.ToString(CultureInfo.InvariantCulture);
         }
+
+        /// <summary>True when the port is the default of the URI's scheme, which an authority omits.</summary>
+        internal static bool IsDefaultPort(Uri uri) =>
+            (uri.Scheme == "https" && uri.Port == 443) || (uri.Scheme == "http" && uri.Port == 80);
 
         /// <summary>The wire form of <paramref name="uri"/>'s host (no port), see <see cref="WireHost.TryFromUri"/>.</summary>
         /// <exception cref="HttpFieldValidationException">
