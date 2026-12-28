@@ -439,6 +439,8 @@ By default the client offers `server_no_context_takeover` and requires it in the
 other, allow context takeover (RFC 7692 section 7.1.1):
 
 ```csharp
+using TurboHTTP.WebSocket;
+
 var options = new WebSocketConnectionOptions().WithCompression(new PerMessageDeflateOptions(
     clientNoContextTakeover: false,   // keep the window for outgoing messages
     serverNoContextTakeover: false,   // let the server keep its window
