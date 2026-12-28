@@ -29,7 +29,7 @@ watchdog.
 
 ## Interop rows (`--only interop`)
 
-The production `RawSocketTransport` (SslStream, ALPN h2) talks to seven servers over TLS on loopback.
+The production `RawSocketTransport` (SslStream, ALPN h2) talks to eight servers over TLS on loopback.
 Every container listens on 8443 with the per-run directory mounted read-only on `/pki`
 (`leaf-valid.pem`, `leaf.key`, `www/`), and every image is pinned by digest, directly in `run.sh` or
 through the `FROM` lines of its Dockerfile under `docker/`:
@@ -43,6 +43,7 @@ through the `FROM` lines of its Dockerfile under `docker/`:
 | Go net/http | Go 1.23 build, multi-stage onto `alpine:3.20` (`docker/go/main.go`) | echoes | served |
 | Envoy 1.32.1 | `envoyproxy/envoy:v1.32.1` | `uploaded\n` (`direct_response`, sent before the body is read) | served (Lua filter) |
 | nghttpx | Debian bookworm `nghttp2-proxy` in front of `nghttp2-server` over h2c (`docker/nghttpx`) | echoes (nghttpd behind it) | served (`--add-response-header` on every response) |
+| nghttp2-settings | own server on Debian bookworm's libnghttp2 1.52.0 (`docker/nghttp2-settings/main.c`) | not served | not served: it runs only the `settings-raise-*` rows below |
 
 No official h2o image is pullable anonymously, so h2o comes from Debian's package on the same pinned
 base as nghttpd. Envoy has no static-file serving: each path is a `direct_response` read from `/pki/www`
@@ -77,6 +78,24 @@ BouncyCastle has no platform verifier on Linux (#248), so the harness trusts the
 hook. These rows are the Editor-independent proof for #255: the Unity Editor's Mono `SslStream` has no
 ALPN, and the vendored BouncyCastle strip has no TLS server, so no loopback origin inside the Editor can
 select h2. Device validation of h2 through CONNECT stays with #103.
+
+The `settings-raise-*` rows (#704) run only against `nghttp2-settings`. nghttpd cannot change its SETTINGS while a
+connection is open, so this server is a small program on libnghttp2:
+
+| Row | What the server raises and lowers during the upload | libnghttp2's answer to a raised value used before the ACK |
+| --- | --- | --- |
+| `settings-raise-max-frame-size` | MAX_FRAME_SIZE 16384 / 32768 | GOAWAY(FRAME_SIZE_ERROR) |
+| `settings-raise-initial-window-size` | INITIAL_WINDOW_SIZE 20000 / 262144 | RST_STREAM(FLOW_CONTROL_ERROR) |
+| `settings-raise-header-table-size` | HEADER_TABLE_SIZE 0 / 4096 | GOAWAY(COMPRESSION_ERROR) |
+| `settings-raise-all` | all three in one SETTINGS frame | any of these |
+
+libnghttp2 applies its own SETTINGS when the client's ACK arrives and enforces the old values until then (RFC 9113
+6.5.3). The client runs four 8 MiB uploads and four loops of small requests on one connection, so DATA and HEADERS wait
+for the write lock when a raise arrives. A row passes when every request succeeded and the server counted at least 300
+raises whose value the client used after the ACK, and as many DATA frames (for the table size also HEADERS frames)
+between a raise and its ACK. The row prints the counters. A client that uses a raised value too early hits a race, so
+one raise does not prove much: hundreds do. When a row fails, `docker-nghttp2-settings.log` names the error the server
+sent.
 
 h2spec tests servers, not clients, so it is not used. The adversarial rows are the client-side
 counterpart: they check how the client reacts to hostile server frames.
