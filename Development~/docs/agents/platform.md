@@ -18,9 +18,10 @@ Load for TLS, sockets, IL2CPP/AOT, iOS/Android behavior, timeouts or device vali
   (revocation off): Windows crypt32, macOS and iOS SecTrust, the Android trust manager. Linux has no
   verifier, so every certificate is rejected (`certificate_unknown`). The macOS, iOS and Android
   verifiers are not device-validated yet (#33, #239, #447). The verifier runs on its own thread, never on a
-  pool thread (`PlatformVerifierThread`, #923). The Windows chain flags are `CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL`
-  and `CERT_CHAIN_DISABLE_AIA`; the root auto-update is not disabled (#938), but by Microsoft's documentation the
-  cache-only flag also blocks a root download. Not checked on Windows.
+  pool thread (`PlatformVerifierThread`, #923). Windows evaluates a chain with cached data first; only when no
+  trusted root is found, a second pass lets it download a missing root of its root program (#938). At most 3 run
+  at once, below the limit of 4 abandoned calls. Not checked on Windows, nor whether a hung download delays the
+  other crypt32 calls.
 - TLS fallback rule (#34, #110): Auto mode picks the TLS provider before the handshake and never
   picks one without full certificate chain validation; a failed handshake (certificate,
   authentication, network or platform capability) propagates to the caller with no runtime

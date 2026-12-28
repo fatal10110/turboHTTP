@@ -20,6 +20,7 @@ namespace TurboHTTP.Tests.Transport.Tls
         private static readonly DateTime Now = new DateTime(2027, 1, 1, 0, 0, 0, DateTimeKind.Utc);
 
         private byte[][] _savedAnchors;
+        private NoWindowsRootDownloads _noRootDownloads;
 
         [SetUp]
         public void SetUp()
@@ -29,11 +30,13 @@ namespace TurboHTTP.Tests.Transport.Tls
 
             _savedAnchors = ServerCertificateVerifier.SnapshotTestTrustAnchors();
             ServerCertificateVerifier.RestoreTestTrustAnchors(null);
+            _noRootDownloads = new NoWindowsRootDownloads();
         }
 
         [TearDown]
         public void TearDown()
         {
+            _noRootDownloads?.Dispose();
             ServerCertificateVerifier.RestoreTestTrustAnchors(_savedAnchors);
         }
 

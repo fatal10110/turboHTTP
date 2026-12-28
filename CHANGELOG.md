@@ -215,10 +215,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   not on Mono, IL2CPP or a device.
 - BouncyCastle TLS: certificate verification no longer blocks a thread-pool thread (#923). The effect on Android
   has not been measured on a device.
-- Windows with `TlsBackend.BouncyCastle`: the crypt32 verifier no longer disables the Windows root auto-update
-  (`CERT_CHAIN_DISABLE_AUTH_ROOT_AUTO_UPDATE`). It still searches only cached URLs, so by Microsoft's
-  documentation a root that is not installed yet may still be rejected; this was not checked on Windows (#938).
-  AIA fetching and revocation checks stay off.
+- Windows with `TlsBackend.BouncyCastle`: when no installed root matches, certificate verification lets Windows
+  download the missing root of its own root program (#938). The 10 s limit of a verification includes the download.
+  AIA fetching and revocation checks stay off. This follows Microsoft's documentation of the crypt32 flags; it was
+  not checked on Windows.
 - Outside IL2CPP players a new connection no longer waits, for up to 1 s, for a socket operation that was
   abandoned while pending; IL2CPP players behave as before (#531). Not run in a Mono player.
 - Android background networking no longer makes a blocking JNI call per request once its plugin is initialized

@@ -1,5 +1,6 @@
 using System;
 using System.Runtime.InteropServices;
+using System.Threading;
 
 namespace TurboHTTP.Transport.Tls
 {
@@ -12,12 +13,17 @@ namespace TurboHTTP.Transport.Tls
     /// <remarks>
     /// <para>The chain engine uses the current user's trust store (which includes the machine
     /// roots, enterprise roots and the disallowed store), at the caller's verification time, with
-    /// revocation off (decision A) and no AIA fetch. The automatic update of Windows' own root
-    /// program is not disabled (#938), but the call still asks for cached URLs only, and Microsoft
-    /// documents that flag as excluding third-party roots too. So a root the machine has not
-    /// installed yet may still be untrusted here where SChannel would fetch it.</para>
+    /// revocation off (decision A) and no AIA fetch.</para>
+    /// <para>A chain is evaluated with cached data first. Only when that finds no trusted root, a second
+    /// pass lets Windows download a missing root of its own root program (#938). The caller stops
+    /// waiting at <see cref="PlatformVerifierLimits.Timeout"/>, but nothing cancels the download, and
+    /// Microsoft documents <c>dwUrlRetrievalTimeout</c> of this call for revocation only. So
+    /// <see cref="MaxRootDownloads"/> keeps downloads that hang below the limit of abandoned calls,
+    /// which rejects every host. Whether a hung download delays other calls inside crypt32 is not
+    /// documented and was not checked.</para>
     /// <para>Test anchors (loopback fixtures only) run through a private chain engine whose
-    /// exclusive root store holds exactly those anchors; production registers none.</para>
+    /// exclusive root store holds exactly those anchors, without the second pass; production
+    /// registers none.</para>
     /// <para>Every handle (stores, certificate context, engine, chain context) is released once in
     /// <c>finally</c>. Compiled on every platform (the import resolves on first call), installed
     /// only on Windows.</para>
@@ -41,11 +47,37 @@ namespace TurboHTTP.Transport.Tls
         private const uint MaxCertificateBytes = 64 * 1024;
 
         /// <summary>
-        /// <c>dwFlags</c> of <c>CertGetCertificateChain</c>. No revocation flag (decision A) and no
-        /// <c>CERT_CHAIN_DISABLE_AUTH_ROOT_AUTO_UPDATE</c> (#938); both flags here only limit what
-        /// crypt32 may download, neither relaxes a check.
+        /// <c>dwFlags</c> of <c>CertGetCertificateChain</c> for the first pass, which downloads nothing.
+        /// No revocation flag (decision A).
         /// </summary>
-        internal const uint ChainFlags = CertChainCacheOnlyUrlRetrieval | CertChainDisableAia;
+        internal const uint CachedChainFlags = CertChainCacheOnlyUrlRetrieval | CertChainDisableAia;
+
+        /// <summary>
+        /// The flags of the second pass. Neither <c>CERT_CHAIN_DISABLE_AUTH_ROOT_AUTO_UPDATE</c> nor
+        /// <c>CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL</c>: Microsoft documents both as blocking the
+        /// download of a missing root (#938). AIA has its own flag and stays off.
+        /// </summary>
+        internal const uint RootDownloadChainFlags = CertChainDisableAia;
+
+        /// <summary>
+        /// Second passes that may run at once. Below <see cref="PlatformVerifierLimits.MaxAbandoned"/>:
+        /// at that many abandoned calls every verification of the process is rejected, and a server
+        /// with an unknown root could cause that on a network that blocks the download.
+        /// </summary>
+        internal const int MaxRootDownloads = 3;
+
+        /// <summary>
+        /// Longest wait for a free second pass, for parallel first requests to a host whose root is
+        /// missing. When it ends without a place the chain is rejected, also if the root arrives later.
+        /// Well under <see cref="PlatformVerifierLimits.Timeout"/>: a waiting call always returns.
+        /// </summary>
+        internal static readonly TimeSpan RootDownloadWait = TimeSpan.FromSeconds(3);
+
+        /// <summary>The free second passes. Never disposed: it lives for the process.</summary>
+        internal static readonly SemaphoreSlim RootDownloads = new SemaphoreSlim(MaxRootDownloads, MaxRootDownloads);
+
+        /// <summary>One evaluation of a chain with the given <c>dwFlags</c>.</summary>
+        internal delegate CertificateVerificationResult ChainPass(uint chainFlags);
 
         private static readonly IntPtr CertStoreProvMemory = (IntPtr)2;
         private static readonly IntPtr CertChainPolicySsl = (IntPtr)4;
@@ -90,6 +122,40 @@ namespace TurboHTTP.Transport.Tls
         /// </summary>
         internal static CertificateVerificationResult Evaluate(
             byte[][] chainDer, string host, DateTime verificationTimeUtc, byte[][] testAnchors)
+            => RunPasses(
+                flags => EvaluatePass(chainDer, host, verificationTimeUtc, testAnchors, flags),
+                testAnchors == null || testAnchors.Length == 0,
+                RootDownloads,
+                RootDownloadWait);
+
+        /// <summary>
+        /// Runs <paramref name="pass"/> with cached data, and once more with
+        /// <see cref="RootDownloadChainFlags"/> when no trusted root was found and
+        /// <paramref name="downloads"/> has a free place within <paramref name="wait"/>. Both passes make
+        /// the same checks; without the second one the first result, a rejection, stands.
+        /// </summary>
+        internal static CertificateVerificationResult RunPasses(
+            ChainPass pass, bool allowRootDownload, SemaphoreSlim downloads, TimeSpan wait)
+        {
+            var cached = pass(CachedChainFlags);
+            if (cached.Status != CertificateVerificationStatus.UntrustedRoot || !allowRootDownload)
+                return cached;
+
+            // Blocks a verifier thread, never a pool thread (PlatformVerifierThread).
+            if (!downloads.Wait(wait))
+                return cached;
+            try
+            {
+                return pass(RootDownloadChainFlags);
+            }
+            finally
+            {
+                downloads.Release();
+            }
+        }
+
+        private static CertificateVerificationResult EvaluatePass(
+            byte[][] chainDer, string host, DateTime verificationTimeUtc, byte[][] testAnchors, uint chainFlags)
         {
             if (chainDer == null || chainDer.Length == 0)
                 return Fail(CertificateVerificationStatus.Invalid, "empty certificate chain");
@@ -159,7 +225,7 @@ namespace TurboHTTP.Transport.Tls
                     para.RequestedUsage.Usage.cUsageIdentifier = 1;
                     para.RequestedUsage.Usage.rgpszUsageIdentifier = usage.AddrOfPinnedObject();
 
-                    built = CertGetCertificateChain(engine, leaf, ref fileTime, extraStore, ref para, ChainFlags,
+                    built = CertGetCertificateChain(engine, leaf, ref fileTime, extraStore, ref para, chainFlags,
                         IntPtr.Zero, out chain) != 0 && chain != IntPtr.Zero;
                 }
                 finally
