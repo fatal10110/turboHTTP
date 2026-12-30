@@ -444,6 +444,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the SETTINGS ACK. A server that enforces its settings from the ACK on could end the connection.
 - WebSocket: the buffer returned by `IWebSocketExtension.TransformOutbound` is now disposed also when the
   connection rejects that extension's RSV bits.
+- WebSocket: with permessage-deflate and default options, a compressed message that ends inside a DEFLATE block
+  now fails with `WebSocketError.DecompressionFailed` (close code 1007) and data after a final block is decoded;
+  both reached the application as a shortened message without an error (#2021). A managed decoder replaces
+  `DeflateStream` for inbound messages. In a Linux benchmark (200 bytes to 1 MB) it took 0.4 to 1.1
+  times as long as `DeflateStream` on .NET 8 and 0.3 to 2.3 times as long on Mono 6.8, depending on the data. Not
+  measured on Unity, IL2CPP or a device (#2027).
 - WebSocket: sending a message of about 2 GB no longer aborts the connection after the message was written.
 - WebSocket: when every address of a connect fails, the first failure keeps its original stack trace, as over HTTP.
 - HTTP/2: a cancellation callback on a connection's token that throws (for example one the transport stream

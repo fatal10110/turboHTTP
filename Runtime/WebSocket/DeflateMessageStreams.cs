@@ -5,73 +5,6 @@ using TurboHTTP.Core.Internal;
 namespace TurboHTTP.WebSocket
 {
     /// <summary>
-    /// The input of one message's inflater: the compressed payload followed by the 00 00 FF FF the sender removed
-    /// (RFC 7692 section 7.2.2), read without copying the payload into one buffer with it.
-    /// </summary>
-    /// <remarks>Reused for the messages of one direction of one connection; it holds a payload only between
-    /// <see cref="Begin"/> and <see cref="End"/>. Not thread-safe.</remarks>
-    internal sealed class DeflatePayloadStream : Stream
-    {
-        internal static readonly byte[] Tail = { 0x00, 0x00, 0xFF, 0xFF };
-
-        private ReadOnlyMemory<byte> _payload;
-        private int _payloadRead;
-        private int _tailRead = Tail.Length;
-
-        /// <summary>Starts a message. <paramref name="payload"/> is borrowed until <see cref="End"/>.</summary>
-        public void Begin(ReadOnlyMemory<byte> payload)
-        {
-            _payload = payload;
-            _payloadRead = 0;
-            _tailRead = 0;
-        }
-
-        /// <summary>Forgets the payload: every later read is at the end of the stream.</summary>
-        public void End()
-        {
-            _payload = default;
-            _payloadRead = 0;
-            _tailRead = Tail.Length;
-        }
-
-        public override int Read(byte[] buffer, int offset, int count) => Read(new Span<byte>(buffer, offset, count));
-
-        public override int Read(Span<byte> buffer)
-        {
-            int fromPayload = Math.Min(buffer.Length, _payload.Length - _payloadRead);
-            _payload.Span.Slice(_payloadRead, fromPayload).CopyTo(buffer);
-            _payloadRead += fromPayload;
-
-            // The tail joins the payload's last bytes, so a small message is still one read.
-            buffer = buffer.Slice(fromPayload);
-            int fromTail = Math.Min(buffer.Length, Tail.Length - _tailRead);
-            new ReadOnlySpan<byte>(Tail, _tailRead, fromTail).CopyTo(buffer);
-            _tailRead += fromTail;
-
-            return fromPayload + fromTail;
-        }
-
-        public override bool CanRead => true;
-        public override bool CanSeek => false;
-        public override bool CanWrite => false;
-        public override long Length => throw new NotSupportedException();
-
-        public override long Position
-        {
-            get => throw new NotSupportedException();
-            set => throw new NotSupportedException();
-        }
-
-        public override void Flush()
-        {
-        }
-
-        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
-        public override void SetLength(long value) => throw new NotSupportedException();
-        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
-    }
-
-    /// <summary>
     /// The LZ77 window one direction of a connection keeps between messages with context takeover (RFC 7692 section
     /// 7.2): the last 32768 bytes of the messages transformed so far. Not thread-safe.
     /// </summary>
@@ -114,6 +47,9 @@ namespace TurboHTTP.WebSocket
         /// <summary>The longest byte array the runtimes allocate.</summary>
         internal const int MaxArrayLength = 0x7FFFFFC7;
 
+        // Below it a loop is faster than the call.
+        private const int BlockCopyMinimum = 16;
+
         private byte[] _array;
         private int _length;
         private int _maxLength;
@@ -152,11 +88,27 @@ namespace TurboHTTP.WebSocket
             if (count > FreeSpace.Count)
                 Grow(count);
 
-            byte[] array = _array;
-            int end = _length + count;
-            for (int i = _length; i < end; i++)
-                array[i] = array[i - distance];
-            _length = end;
+            CopyMatch(_array, _length, distance, count);
+            _length += count;
+        }
+
+        /// <summary>Copies a match inside <paramref name="array"/>, which has room for it at <paramref name="to"/>.</summary>
+        internal static void CopyMatch(byte[] array, int to, int distance, int count)
+        {
+            if (count >= BlockCopyMinimum && distance >= count)
+            {
+                Buffer.BlockCopy(array, to - distance, array, to, count);
+                return;
+            }
+
+            if (count >= BlockCopyMinimum && distance == 1)
+            {
+                new Span<byte>(array, to, count).Fill(array[to - 1]);
+                return;
+            }
+
+            for (int end = to + count; to < end; to++)
+                array[to] = array[to - distance];
         }
 
         /// <summary>Adds the <paramref name="count"/> bytes the caller put at the start of <see cref="FreeSpace"/>.</summary>

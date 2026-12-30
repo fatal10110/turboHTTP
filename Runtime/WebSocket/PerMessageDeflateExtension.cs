@@ -17,6 +17,9 @@ namespace TurboHTTP.WebSocket
     /// <remarks>Experimental (Phase 18a advanced WebSocket feature): not yet device-verified on IL2CPP (#104).</remarks>
     public sealed class PerMessageDeflateExtension : IWebSocketLimitAwareExtension
     {
+        // How a sync flush ends; it is not sent (RFC 7692 section 7.2.1).
+        private static readonly byte[] SyncFlushTail = { 0x00, 0x00, 0xFF, 0xFF };
+
         // Smallest first array of a message; it doubles from there.
         private const int MinInitialCapacity = 256;
 
@@ -39,22 +42,20 @@ namespace TurboHTTP.WebSocket
         private bool _keepsOutboundWindow;
         private bool _keepsInboundWindow;
 
-        // The kept windows, created with the first message that needs them. Each belongs to its direction like the
-        // adapters below, and this extension is their only owner: Reset and Dispose drop them.
+        // The kept outbound window and the inflater, which holds the inbound one if it is kept; created with the first
+        // message that needs them. Each belongs to its direction like the outputs below, and this extension is their
+        // only owner: Reset and Dispose drop them.
         private SyncFlushDeflater.Window _outboundWindow;
-        private ContextTakeoverInflater _inboundInflater;
+        private MessageInflater _inboundInflater;
         // The server's window went on past a message this side could not decode, so no later one can be trusted.
         private bool _inboundWindowLost;
 
-        // Adapters around each message's own DeflateStream, reused so a message does not allocate them again. They hold
-        // a payload or an array only while one message is transformed, so nothing passes from one message to the next.
+        // The message output of each direction, reused so a message does not allocate it again. They hold an array only while one
+        // message is transformed, so nothing passes from one message to the next.
         // Each belongs to one direction, whose transforms run one at a time (IWebSocketExtension); the two directions
         // run concurrently and share none of them.
         private readonly PooledMessageStream _outboundCompressed = new PooledMessageStream();
-        private readonly DeflatePayloadStream _inboundCompressed = new DeflatePayloadStream();
         private readonly PooledMessageStream _inboundInflated = new PooledMessageStream();
-        // One byte read past a full array; DeflateStream.ReadByte allocates it on every call.
-        private readonly byte[] _inboundNextByte = new byte[1];
 
         /// <summary>
         /// Test hook: compress messages without client_no_context_takeover with
@@ -63,7 +64,7 @@ namespace TurboHTTP.WebSocket
         internal bool ForceSyncFlushDeflater { get; set; }
 
         /// <summary>For tests: true while a window is kept for context takeover.</summary>
-        internal bool HoldsWindow => _outboundWindow != null || _inboundInflater != null;
+        internal bool HoldsWindow => _outboundWindow != null || (_keepsInboundWindow && _inboundInflater != null);
 
         /// <summary>Creates the RFC 7692 permessage-deflate extension (experimental). <paramref name="maxMessageSize"/> bounds each decompressed inbound message; a connection with a smaller MaxMessageSize lowers it to that.</summary>
         public PerMessageDeflateExtension(
@@ -309,7 +310,7 @@ namespace TurboHTTP.WebSocket
 
             try
             {
-                return _keepsInboundWindow ? DecompressWithWindow(payload) : Decompress(payload);
+                return Decompress(payload);
             }
             catch (WebSocketException)
             {
@@ -326,7 +327,7 @@ namespace TurboHTTP.WebSocket
         }
 
         /// <inheritdoc />
-        /// <remarks>Drops the windows kept for context takeover; nothing else is kept between messages.</remarks>
+        /// <remarks>Drops the windows kept for context takeover; nothing else passes from one message to the next.</remarks>
         public void Reset()
         {
             DropWindows();
@@ -380,7 +381,7 @@ namespace TurboHTTP.WebSocket
                     // The message ends at the sync flush (#217): a server that keeps its LZ77 window across
                     // messages (no client_no_context_takeover agreed, RFC 7692 section 7.2.2) inflates every
                     // message with one stream and cannot continue past a final block.
-                    endsAtSyncFlush = output.TryRemoveTail(DeflatePayloadStream.Tail);
+                    endsAtSyncFlush = output.TryRemoveTail(SyncFlushTail);
                     if (endsAtSyncFlush)
                         output.DropFurtherWrites();
                 }
@@ -395,7 +396,7 @@ namespace TurboHTTP.WebSocket
 
                     // The server resets its inflater per message: keep the final block and add the empty
                     // stored block RFC 7692 section 7.2.1 step 2 requires, minus its 00 00 FF FF (7.2.3.4).
-                    if (!output.TryRemoveTail(DeflatePayloadStream.Tail))
+                    if (!output.TryRemoveTail(SyncFlushTail))
                         output.WriteByte(0x00);
                 }
 
@@ -407,7 +408,7 @@ namespace TurboHTTP.WebSocket
             }
         }
 
-        private IMemoryOwner<byte> DecompressWithWindow(ReadOnlyMemory<byte> payload)
+        private IMemoryOwner<byte> Decompress(ReadOnlyMemory<byte> payload)
         {
             if (_inboundWindowLost)
             {
@@ -416,12 +417,13 @@ namespace TurboHTTP.WebSocket
                     "An earlier message failed to decompress, and this one may refer to it.");
             }
 
-            _inboundWindowLost = true;
+            // Without a kept window a message that fails says nothing about the next one.
+            _inboundWindowLost = _keepsInboundWindow;
             PooledMessageStream output = _inboundInflated;
             try
             {
                 if (_inboundInflater == null)
-                    _inboundInflater = new ContextTakeoverInflater();
+                    _inboundInflater = new MessageInflater(_keepsInboundWindow);
 
                 output.Begin(Math.Max(payload.Length, MinInitialCapacity), _maxMessageSize);
                 _inboundInflater.Inflate(payload.Span, output);
@@ -434,58 +436,6 @@ namespace TurboHTTP.WebSocket
                 output.Release();
                 if (_inboundWindowLost)
                     _inboundInflater = null;
-            }
-        }
-
-        private IMemoryOwner<byte> Decompress(ReadOnlyMemory<byte> payload)
-        {
-            int maxMessageSize = _maxMessageSize;
-            DeflatePayloadStream input = _inboundCompressed;
-            PooledMessageStream output = _inboundInflated;
-            try
-            {
-                input.Begin(payload);
-                output.Begin(Math.Max(payload.Length, MinInitialCapacity), maxMessageSize);
-
-                // A new inflater per message: a kept one would let this message refer back into the previous one's
-                // bytes, which server_no_context_takeover rules out (RFC 7692 section 7.1.1.1).
-                using (var inflate = new DeflateStream(input, CompressionMode.Decompress, leaveOpen: true))
-                {
-                    while (true)
-                    {
-                        ArraySegment<byte> free = output.FreeSpace;
-                        if (free.Count > 0)
-                        {
-                            int read = inflate.Read(free.Array, free.Offset, free.Count);
-                            if (read <= 0)
-                                break;
-
-                            output.Advance(read);
-                            continue;
-                        }
-
-                        // Full: one more byte tells a message that ends here from one that needs a larger array or
-                        // breaks the limit.
-                        if (inflate.Read(_inboundNextByte, 0, 1) <= 0)
-                            break;
-
-                        if (output.WrittenLength >= maxMessageSize)
-                        {
-                            throw new WebSocketException(
-                                WebSocketError.DecompressedMessageTooLarge,
-                                "Decompressed payload exceeds configured MaxMessageSize.");
-                        }
-
-                        output.Write(_inboundNextByte, 0, 1);
-                    }
-                }
-
-                return output.DetachAsOwner();
-            }
-            finally
-            {
-                input.End();
-                output.Release();
             }
         }
 

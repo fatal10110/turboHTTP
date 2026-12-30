@@ -203,7 +203,9 @@ recorded in the PR and in this table.
   a send or receive.
 - permessage-deflate context takeover (#1097): `PerMessageDeflateExtension` owns both windows. The outbound one
   (`SyncFlushDeflater.Window`) is touched only under the message lock, the inbound one
-  (`ContextTakeoverInflater`, a managed decoder, not a kept `DeflateStream`) only on the receive loop.
+  (inside `MessageInflater`) only on the receive loop. `MessageInflater`, a managed decoder, inflates every inbound
+  message, with or without a kept window: `DeflateStream` reports neither data after a final block nor a message
+  that ends inside a block (#2021).
   `WebSocketSendPipeline` drops the outbound window when a message is not sent, so no later message refers to
   bytes the server never saw.
 

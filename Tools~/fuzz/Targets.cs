@@ -457,8 +457,8 @@ namespace TurboHTTP.Tools.Fuzz
 
         /// <summary>
         /// permessage-deflate inflate alone, several messages on one negotiated extension. Every input runs
-        /// twice: each message on a fresh context (server_no_context_takeover, DeflateStream), then all on
-        /// one kept window (context takeover, ContextTakeoverInflater). Input: repeated [u16 BE length][payload];
+        /// twice: each message on a fresh context (server_no_context_takeover), then all on one kept window
+        /// (context takeover). Input: repeated [u16 BE length][payload];
         /// each payload is a compressed message body (RSV1 set, the 00 00 ff ff tail stripped).
         /// </summary>
         private static void WsInflate(byte[] data)
@@ -494,10 +494,10 @@ namespace TurboHTTP.Tools.Fuzz
             }
             catch (WebSocketException ex)
             {
-                // TransformInbound wraps whatever the inflater throws. The managed one rejects bad data with
+                // TransformInbound wraps whatever the inflater throws. It rejects bad data with
                 // InvalidDataException only, so an index, overflow or argument fault inside is a defect.
-                if (keepWindow && ex.InnerException != null && ex.InnerException is not InvalidDataException)
-                    throw new FuzzFindingException("the kept-window inflater failed with an undocumented exception", ex);
+                if (ex.InnerException != null && ex.InnerException is not InvalidDataException)
+                    throw new FuzzFindingException("the message inflater failed with an undocumented exception", ex);
 
                 Expected(ex);
             }

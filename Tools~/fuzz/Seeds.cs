@@ -239,6 +239,9 @@ namespace TurboHTTP.Tools.Fuzz
                 ("rfc7692-hello", Blocks(Hex("f248cdc9c90700"))),
                 ("rfc7692-stored", Blocks(Hex("000500faff48656c6c6f00"))),
                 ("empty", Blocks(Hex("00"))),
+                // RFC 7692 Section 7.2.1: blocks behind a final block in one message, and a block cut short (#2021).
+                ("two-final-blocks", Blocks(Hex("f348cdc9c90700f348cdc9c9070000"))),
+                ("truncated-block", Blocks(Hex("f248cd"))),
                 // RFC 7692 Section 7.2.3.2: the second "Hello" refers back to the first (context takeover).
                 ("rfc7692-takeover", Blocks(Hex("f248cdc9c90700"), Hex("f200110000"))),
             };
