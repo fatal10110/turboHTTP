@@ -37,18 +37,12 @@ namespace TurboHTTP.Tests.Editor
         // The tabs that show a body.
         private static readonly int[] BodyTabs = { ResponseTab, RawTab, RequestTab };
 
-        private bool _savedCaptureEnabled;
-        private bool _savedCaptureWithoutViewer;
-        private RedactionPolicy _savedPolicy;
         private HttpMonitorWindow _window;
         private bool _windowShown;
 
         [SetUp]
         public void SetUp()
         {
-            _savedCaptureEnabled = MonitorInterceptor.CaptureEnabled;
-            _savedCaptureWithoutViewer = MonitorInterceptor.CaptureWithoutViewer;
-            _savedPolicy = MonitorInterceptor.RedactionPolicy;
             MonitorInterceptor.ClearHistory();
         }
 
@@ -66,10 +60,6 @@ namespace TurboHTTP.Tests.Editor
 
             _window = null;
             _windowShown = false;
-            MonitorInterceptor.ClearHistory();
-            MonitorInterceptor.RedactionPolicy = _savedPolicy;
-            MonitorInterceptor.CaptureEnabled = _savedCaptureEnabled;
-            MonitorInterceptor.CaptureWithoutViewer = _savedCaptureWithoutViewer;
         }
 
         // Needs no graphics device: the calls a repaint of each tab makes for its texts, without the drawing.
