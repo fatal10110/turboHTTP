@@ -84,11 +84,13 @@ namespace TurboHTTP.Tests.Transport
                     }
 
                     Assert.AreEqual(trace.Throws(i), failure != null, "receive " + i + ": " + failure);
-                    // An ended loop also fails a receive, but it does not iterate for it.
-                    Assert.Greater(channel.PollIterations, iterations, "the loop no longer runs for receive " + i);
+                    // An ended loop also fails a receive, but it never iterates again. The next iteration may start
+                    // after the receive completed: the loop counts an iteration before it looks for work.
+                    await AbandonedSocketIoTests.WaitUntilAsync(
+                        () => channel.PollIterations > iterations, "the loop no longer runs for receive " + i);
                     trace.Record(i.ToString());
                 }
-            }, Guard);
+            }, Guard + Guard); // longer than the wait above, whose message says what went wrong
 
             trace.AssertVisited(trace.FirstToLast);
         }

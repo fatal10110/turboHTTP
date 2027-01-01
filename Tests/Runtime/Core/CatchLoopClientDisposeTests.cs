@@ -1,4 +1,5 @@
 using System;
+using System.Runtime.ExceptionServices;
 using System.Threading;
 using System.Threading.Tasks;
 using NUnit.Framework;
@@ -32,7 +33,13 @@ namespace TurboHTTP.Tests.Core
             var options = CreateOptions(trace);
             options.BaseUrl = "ftp://example.test/";
 
-            trace.Run(() => Assert.Catch<ArgumentException>(() => new UHttpClient(options)));
+            trace.Run(() =>
+            {
+                // A loop that reads a wrong index replaces the rejection with an ArgumentOutOfRangeException.
+                var failure = Assert.Catch(() => new UHttpClient(options));
+                if (failure.GetType() != typeof(ArgumentException))
+                    ExceptionDispatchInfo.Capture(failure).Throw();
+            });
 
             trace.AssertVisited(trace.LastToFirst + " transport");
         }
