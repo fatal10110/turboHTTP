@@ -19,9 +19,12 @@ What a user receives is `Runtime/`, `Editor/` (customer-facing build hooks and s
 Internal material (`Development~/`, `Tools~/`, `.claude/`, `.github/`) is never imported. Check the OpenUPM
 contents with `npm pack --dry-run` from the repository root.
 
-There is no `.unitypackage` and no Asset Store listing for v1.0. Whether to list on the Asset Store
-(free or paid) is a post-1.0 decision. The old Asset Store tasks in
-[`phases/phase-17-release.md`](phases/phase-17-release.md) (17.3, 17.6) are superseded by this document.
+**Asset Store:** a **free** listing was chosen (owner decision 2026-12-13, #101). The upload and the
+submission are the owner's, in the publisher portal. The store gets its own copy of each tag, built by
+[`store_package.py`](../../Tools~/release/store_package.py) and attached to the GitHub Release; see
+[Asset Store copy](#asset-store-copy). There is no `.unitypackage` in the repository or on the Release.
+The old Asset Store tasks in [`phases/phase-17-release.md`](phases/phase-17-release.md) (17.3, 17.6) are
+superseded by this document.
 
 ## Versioning
 
@@ -121,7 +124,10 @@ Work from a clean worktree of the commit you will tag (normally `origin/main`).
 
 8. The **Release** workflow (`.github/workflows/release.yml`) checks that the tag is on `main`, takes the
    notes from the CHANGELOG section, and creates the GitHub Release (a pre-release when the tag contains `-`).
-   If it fails, fix the cause on `main` and release the next version. Do not re-tag. Once the Release exists,
+   As its last step it attaches the [Asset Store copy](#asset-store-copy),
+   `TurboHTTP-vX.Y.Z-asset-store.zip`. If it fails before the Release exists, fix the cause on `main` and release
+   the next version. Do not re-tag. If only that last step fails, the tag and the Release stay as they are:
+   attach the zip by hand (Asset Store copy, below). Once the Release exists,
    attach the certification matrix of step 4:
    `gh release upload vX.Y.Z TestResults~/unity-platform-matrix.json -R fatal10110/turboHTTP`.
 
@@ -133,3 +139,36 @@ Work from a clean worktree of the commit you will tag (normally `origin/main`).
     `https://openupm.com/packages/com.turbohttp.complete/`. A failed build there needs a new version.
 11. **Announce.** Link the GitHub Release from the milestone or tracking issue, and close the milestone when
     it is complete.
+
+## Asset Store copy
+
+The store needs another layout than the package: everything under `Assets/TurboHTTP`, and `Samples` and
+`Documentation` without the `~` (the uploader does not export such folders). The script reads a tag or commit
+from git, never the working tree:
+
+```bash
+python3 'Tools~/release/store_package.py' vX.Y.Z --out <directory>
+```
+
+The zip holds `Assets/TurboHTTP` with `Runtime/`, `Editor/`, `Plugins/`, `Samples/`, `Documentation/`,
+`package.json` (`TurboHttpLinkerProcessor` finds the package root by it), `README.md`, `CHANGELOG.md`,
+`LICENSE.md` and `Third-Party Notices.md`. `Tests/`, `Development~/`, `Tools~/`, dot files and folders,
+`AGENTS.md`, `CLAUDE.md` and `CONTRIBUTING.md` are left out, and links to them point at GitHub at the tag.
+The build fails, and writes nothing, on a dangling link, a path over 150 characters, an asset without a
+`.meta`, an internal file, or a new top-level entry that the script neither keeps nor leaves out. Two builds
+of one commit by one version of the script are byte-identical, and the generated `.meta` GUIDs depend only on
+the path, so they are the same in every release.
+
+If the Release workflow's last step failed, build from a checkout of `main` (or of the fix) and attach it:
+`gh release upload vX.Y.Z <directory>/TurboHTTP-vX.Y.Z-asset-store.zip -R fatal10110/turboHTTP`.
+
+Before each upload (owner):
+
+1. Unzip into the root of a new project, so that it gets `Assets/TurboHTTP`.
+2. Compile it on Unity 6 for Windows, iOS and Android: **0 errors, 0 warnings** (the store rejects packages
+   that show warnings, and nothing automated catches the Unity 6 ones), and build an Android IL2CPP player.
+   With `TURBOHTTP_BOUNCYCASTLE` defined, the vendored `Lib/` showed 43 CS3021 warnings on 2026-12-13; what
+   the store copy does about them is still open (#101).
+3. Upload from Unity 2022.3 or newer (the version you upload from becomes the listing's minimum).
+4. The listing is free. Its description carries the AI-use disclosure and the third-party notice line
+   ([submission guidelines](https://assetstore.unity.com/publishing/submission-guidelines)).

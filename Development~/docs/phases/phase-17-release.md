@@ -5,11 +5,12 @@
 **Estimated Complexity:** Medium
 **Critical:** Yes - Release preparation
 
-> **Superseded in part (2026-11, #101, #6):** TurboHTTP ships as an open-source UPM package by Git URL and
-> OpenUPM, with no Asset Store listing or `.unitypackage` for v1.0. Tasks 17.2-17.6 (build script, Asset Store
-> builder, checklist, versioning, store metadata) are replaced by
-> [`../release-checklist.md`](../release-checklist.md), [`../openupm.md`](../openupm.md) and
-> `.github/workflows/release.yml`. The Asset Store decision moves to after 1.0. Task 17.1 (CI) is still current.
+> **Superseded in part (2026-11 and 2026-12, #101, #6):** TurboHTTP ships as an open-source UPM package by Git
+> URL and OpenUPM. Tasks 17.2-17.6 (build script, Asset Store builder, checklist, versioning, store metadata) are
+> replaced by [`../release-checklist.md`](../release-checklist.md), [`../openupm.md`](../openupm.md) and
+> `.github/workflows/release.yml`. A **free** Asset Store listing was chosen after 1.0 (2026-12-13): the store
+> copy is built by `Tools~/release/store_package.py`, and the upload and submission stay with the owner.
+> Task 17.1 (CI) is still current.
 
 ## Overview
 
@@ -251,6 +252,11 @@ namespace TurboHTTP.Editor.Build
 
 ### Task 17.3: Asset Store Package Builder
 
+> **Superseded (#101): do not implement.** `Tools~/release/store_package.py` builds the store copy from a tag or
+> commit, without Unity, and the Release workflow attaches it to the GitHub Release. The upload uses the
+> publisher tools by hand ([release checklist](../release-checklist.md#asset-store-copy)). The code below is the
+> old design.
+
 **File:** `Editor/Build/AssetStorePackageBuilder.cs`
 
 ```csharp
@@ -486,6 +492,11 @@ namespace TurboHTTP.Editor
 ```
 
 ### Task 17.6: Asset Store Metadata
+
+> **Superseded (#101): do not implement.** No `AssetStore/` files are added. The owner writes the free listing in
+> the publisher portal; its description needs the AI-use disclosure and the third-party notice line
+> ([release checklist](../release-checklist.md#asset-store-copy)). The text below is stale (it names Unity 2021.3;
+> the package needs 2022.3).
 
 **File:** `AssetStore/Description.txt`
 
