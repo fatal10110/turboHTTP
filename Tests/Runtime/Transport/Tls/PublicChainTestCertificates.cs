@@ -23,6 +23,9 @@ namespace TurboHTTP.Tests.Transport.Tls
     /// (short-lived leaves, such as www.digicert.com's 47-day one, need re-capturing every few weeks)
     /// whose chain ends at a root in every platform root program, and update <see cref="Host"/> and
     /// <see cref="RootCommonName"/> when the host or root changes.</para>
+    /// <para><see cref="ExpiredLeaf"/> (#1370) never needs re-capturing for its age. When the intermediate changes,
+    /// replace it with an expired leaf of the new one: a certificate transparency log holds them (crt.sh, the entry
+    /// without the precertificate poison extension).</para>
     /// </remarks>
     internal static class PublicChainTestCertificates
     {
@@ -43,6 +46,12 @@ namespace TurboHTTP.Tests.Transport.Tls
 
         /// <summary>Leaf validity ends here (2027-05-13T17:54:00Z).</summary>
         internal static readonly DateTime LeafNotAfterUtc = new DateTime(2027, 5, 13, 17, 54, 0, DateTimeKind.Utc);
+
+        /// <summary><see cref="ExpiredLeaf"/> validity starts here (2026-02-11T17:44:10Z).</summary>
+        internal static readonly DateTime ExpiredLeafNotBeforeUtc = new DateTime(2026, 2, 11, 17, 44, 10, DateTimeKind.Utc);
+
+        /// <summary><see cref="ExpiredLeaf"/> validity ended here (2026-08-18T17:30:10Z).</summary>
+        internal static readonly DateTime ExpiredLeafNotAfterUtc = new DateTime(2026, 8, 18, 17, 30, 10, DateTimeKind.Utc);
 
         /// <summary>Subject CN of the platform root the chain must end at.</summary>
         internal const string RootCommonName = "DigiCert Global Root G2";
@@ -126,6 +135,37 @@ namespace TurboHTTP.Tests.Transport.Tls
             "zinHN5fhc3AJX2MaEOr6WGS6TN0fSzBxGYq1JFKZrVMMQCI+GcvGN4nS7oUNI5m6rf/RDz0H3PGdd7vWpKG9MvbfQJvVEvrA8hX/" +
             "4FWHEx8BzeKHfpc25/+bwFYpTkTovigtJ4EMQRVLMmwAJchRosa/mqLSk1ZD4vBbwOY9Am62Qj/+Jfn0wqtb7djixrV2ZVI93HIH" +
             "nD0ikH3TYEX/2aCcn4K6YSliJyYzUtK2hVRh3blu18z8rpydz20V");
+
+        /// <summary>
+        /// An earlier EV RSA leaf for <see cref="Host"/> from the same <see cref="Intermediate"/>, expired on
+        /// <see cref="ExpiredLeafNotAfterUtc"/>, SHA-256 fingerprint 04183FEA...F8C2C565 (crt.sh id 24339245274).
+        /// </summary>
+        internal static byte[] ExpiredLeaf => Convert.FromBase64String(
+            "MIIHeDCCBmCgAwIBAgIQCiKs5C/HH0Y/lT7wtag/DDANBgkqhkiG9w0BAQsFADBRMQswCQYDVQQGEwJVUzETMBEGA1UEChMKQXBwbGUg" +
+            "SW5jLjEtMCsGA1UEAxMkQXBwbGUgUHVibGljIEVWIFNlcnZlciBSU0EgQ0EgMSAtIEcxMB4XDTI2MDIxMTE3NDQxMFoXDTI2MDgxODE3" +
+            "MzAxMFowgccxHTAbBgNVBA8MFFByaXZhdGUgT3JnYW5pemF0aW9uMRMwEQYLKwYBBAGCNzwCAQMTAlVTMRswGQYLKwYBBAGCNzwCAQIM" +
+            "CkNhbGlmb3JuaWExETAPBgNVBAUTCEMwODA2NTkyMQswCQYDVQQGEwJVUzETMBEGA1UECAwKQ2FsaWZvcm5pYTESMBAGA1UEBwwJQ3Vw" +
+            "ZXJ0aW5vMRMwEQYDVQQKDApBcHBsZSBJbmMuMRYwFAYDVQQDDA13d3cuYXBwbGUuY29tMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIB" +
+            "CgKCAQEAk90vvxbvjCycmnxqzhVhARxSD3lFU14ECmveg1JJkfWV2tQckiQjakUx3i5o4oF5BX94TgKHfbQ4CDeNkkTdgiE8c5d1SyQ3" +
+            "0OKMmu5Png+MBtyUERTYE6789ZQSX7Qj4YeZUMnBTB0gF3F0dSNI1gtEi6O0DusC6OkA+kStocebvib99VLqCJ7tTDmJGJBQqBIICVTF" +
+            "JrnUOLBrxrW6wYg8t4bieeaWo6aCDgMORyXYEi6s8QYAVt6ELDmfY3tIK4pQxx2EWOUDAeczIFqx0PtA4csnFOU84OT6DAYZBrcrtahB" +
+            "snW9n2wx1EzvMrnYhuDJPY7dwMJIH1jFIAZLMwIDAQABo4ID0zCCA88wDAYDVR0TAQH/BAIwADAfBgNVHSMEGDAWgBTTvcE8oM81uTTF" +
+            "1NvaEA5M3mr+WDB6BggrBgEFBQcBAQRuMGwwMgYIKwYBBQUHMAKGJmh0dHA6Ly9jZXJ0cy5hcHBsZS5jb20vYXBldnNyc2ExZzEuZGVy" +
+            "MDYGCCsGAQUFBzABhipodHRwOi8vb2NzcC5hcHBsZS5jb20vb2NzcDAzLWFwZXZzcnNhMWcxMDEwPAYDVR0RBDUwM4IQaW1hZ2VzLmFw" +
+            "cGxlLmNvbYINd3d3LmFwcGxlLmNvbYIQd3d3LmFwcGxlLmNvbS5jbjBgBgNVHSAEWTBXMEgGBWeBDAEBMD8wPQYIKwYBBQUHAgEWMWh0" +
+            "dHBzOi8vd3d3LmFwcGxlLmNvbS9jZXJ0aWZpY2F0ZWF1dGhvcml0eS9wdWJsaWMwCwYJYIZIAYb9bAIBMBMGA1UdJQQMMAoGCCsGAQUF" +
+            "BwMBMDUGA1UdHwQuMCwwKqAooCaGJGh0dHA6Ly9jcmwuYXBwbGUuY29tL2FwZXZzcnNhMWcxLmNybDAdBgNVHQ4EFgQUsYvlS10MqKLY" +
+            "BaxFqMlTrsUPubAwDgYDVR0PAQH/BAQDAgWgMA8GCSqGSIb3Y2QGVgQCBQAwggH0BgorBgEEAdZ5AgQCBIIB5ASCAeAB3gB1AJROQ4f6" +
+            "7MHvgfMZJCaoGGUBx9NfOAIBP3JnfVU3LhnYAAABnE3W1lgAAAQDAEYwRAIgVZYmJmSrX0I48qD3ga9siB4X+ABlwS46NibY7CGB67oC" +
+            "IBAQ/tzmhDmJTsQPVsxyB8zzNCFILG3x9KXi84xFDSn/AHYAyKPEf8ezrbk1awE/anoSbeM6TkOlxkb5l605dZkdz5oAAAGcTdbWbAAA" +
+            "BAMARzBFAiEAp40+gQNimcjv5nEpubXnCj+XFNybUatiM0sLr+dXiswCIB+nWWZdG8YT3lLXGMjCOz9+wYEpwnDOm484HO6ExgRlAHYA" +
+            "1219ENGn9XfCx+lf1wC/+YLJM1pl4dCzAXMXwMjFaXcAAAGcTdbWWgAABAMARzBFAiAIC0mUpuft8PG9ro6a3cIre4WawkbDvWNddyCE" +
+            "fow9gQIhAJeHkOZPRSpME/Q8XDSa7hIOYl/0sffaXthwn0MnZaqqAHUAwjF+V0UZo0XufzjespBB68fCIVoiv3/Vta12mtkOUs0AAAGc" +
+            "TdbWdwAABAMARjBEAiBjs2ij+9e0NCA7+aUagaghDIaRm2ebKL2Oq8IHTfXrLQIgJ1LUZZI0r+DEnWN84L+kYfDE2bHKLiAqoRlB4aVd" +
+            "xMwwDQYJKoZIhvcNAQELBQADggEBAIYpW3UNZnJJGsYhOZ+CFutCLPGSMbKPr8nIHXlh4tP3cxkE1D8SUDzsp+81DwzhkJ8cFPz2Jlxz" +
+            "FTWMlumo/vWFxO54OLp0gAbEYBjOFuzf8A32XSwSo6Xoj+dpvD24gje8+COxNaAWsbUQdm9E0oRWsMd9ZcORi6J1Tywhb1uqvMa1XDht" +
+            "ZXEG/yzwtbDQbBHYNBgXPG5odSCzuqfL2aZIcorRzfsZ3Q+cvy/SSsHSFKqXiZHRVuF86IxxcYtnzzppYFBi5ZfvWyyRlXvK2mGWfkjj" +
+            "H+oCFWiClVTllg31d5XLuWTSY1gc8KqbHsGIjKv9FxqHQxokzIjMlyB+T68=");
 
         /// <summary>Apple Public EV Server RSA CA 1 - G1, issued by DigiCert Global Root G2, valid to 2030-04-10.</summary>
         internal static byte[] Intermediate => Convert.FromBase64String(
