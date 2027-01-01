@@ -131,6 +131,11 @@ namespace TurboHTTP.Tools.H2Interop
                 if (server == "kestrel" && (filter == null || serveLog.Contains(filter, StringComparison.Ordinal)))
                     rows.Add((serveLog, ct => ConnectionLog.RowAsync(dir, ct)));
 
+                // Its own server: Kestrel does not renegotiate under HTTP/2 (#1474).
+                const string renegotiation = "interop/kestrel/tls12-renegotiation";
+                if (server == "kestrel" && (filter == null || renegotiation.Contains(filter, StringComparison.Ordinal)))
+                    rows.Add((renegotiation, ct => RenegotiationServer.RowAsync(dir, ct)));
+
                 return await Program.RunRowsAsync(rows, KnownFailures).ConfigureAwait(false);
             }
             catch (Exception ex)
