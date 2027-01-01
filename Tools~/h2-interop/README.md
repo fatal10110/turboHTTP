@@ -163,7 +163,8 @@ the options `SslStreamTlsProvider` builds and prints one `renegotiation-row: out
 types on the socket, so the outcome does not depend on a runtime's exception text. Only `Refused` passes: the server
 asked, the client sent no handshake record and failed the connection before the server ended it. `Http2NotNegotiated`
 skips the test with `[env] h2 not negotiated` where the runtime has no ALPN (Unity's Mono, mono#12880) and fails it
-elsewhere. Every other outcome fails. Without the variable the test is skipped.
+elsewhere. Every other outcome fails. When the TLS handshake, the TLS version or the first request fails, there is no
+such line: the test fails with that exception. Without the variable the test is skipped.
 
 ```bash
 'Tools~/h2-interop/run.sh' --serve-renegotiation 18474           # terminal 1

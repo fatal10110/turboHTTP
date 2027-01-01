@@ -23,6 +23,7 @@ namespace TurboHTTP.Tests.Integration
         private volatile bool _peerRequestedHandshake;
         private volatile bool _clientSentHandshake;
         private volatile bool _peerEnded;
+        private volatile bool _disposed;
 
         public TlsRecordTap(Stream inner)
         {
@@ -49,7 +50,10 @@ namespace TurboHTTP.Tests.Integration
         /// <summary>The client sent a handshake record after <see cref="WatchFromNow"/>: it takes part in a renegotiation.</summary>
         public bool ClientSentHandshake => _clientSentHandshake;
 
-        /// <summary>The server sent an alert or closed the connection after <see cref="WatchFromNow"/>.</summary>
+        /// <summary>
+        /// After <see cref="WatchFromNow"/> the server sent an alert or closed the connection, or a read or write failed (a
+        /// reset). A failure this side caused, by disposing the tap or cancelling the call, does not count.
+        /// </summary>
         public bool PeerEnded => _peerEnded;
 
         /// <summary>Call when the first handshake is complete; the records before it are not reported.</summary>
@@ -66,37 +70,70 @@ namespace TurboHTTP.Tests.Integration
             set => throw new NotSupportedException();
         }
 
-        public override int Read(byte[] buffer, int offset, int count) =>
-            Received(buffer.AsSpan(offset, count), _inner.Read(buffer, offset, count));
-
-        public override async Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+        public override int Read(byte[] buffer, int offset, int count)
         {
-            int read = await _inner.ReadAsync(buffer, offset, count, cancellationToken).ConfigureAwait(false);
+            int read;
+            try
+            {
+                read = _inner.Read(buffer, offset, count);
+            }
+            catch
+            {
+                Failed(CancellationToken.None);
+                throw;
+            }
+
             return Received(buffer.AsSpan(offset, count), read);
         }
 
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
+            ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+
         public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
         {
-            int read = await _inner.ReadAsync(buffer, cancellationToken).ConfigureAwait(false);
+            int read;
+            try
+            {
+                read = await _inner.ReadAsync(buffer, cancellationToken).ConfigureAwait(false);
+            }
+            catch
+            {
+                Failed(cancellationToken);
+                throw;
+            }
+
             return Received(buffer.Span, read);
         }
 
         public override void Write(byte[] buffer, int offset, int count)
         {
             _outbound.Feed(buffer.AsSpan(offset, count));
-            _inner.Write(buffer, offset, count);
+            try
+            {
+                _inner.Write(buffer, offset, count);
+            }
+            catch
+            {
+                Failed(CancellationToken.None);
+                throw;
+            }
         }
 
-        public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
-        {
-            _outbound.Feed(buffer.AsSpan(offset, count));
-            return _inner.WriteAsync(buffer, offset, count, cancellationToken);
-        }
+        public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
+            WriteAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
 
-        public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+        public override async ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
         {
             _outbound.Feed(buffer.Span);
-            return _inner.WriteAsync(buffer, cancellationToken);
+            try
+            {
+                await _inner.WriteAsync(buffer, cancellationToken).ConfigureAwait(false);
+            }
+            catch
+            {
+                Failed(cancellationToken);
+                throw;
+            }
         }
 
         public override void Flush() => _inner.Flush();
@@ -106,9 +143,17 @@ namespace TurboHTTP.Tests.Integration
 
         protected override void Dispose(bool disposing)
         {
+            // First: a pending read fails when the inner stream goes, and that is not the server's doing.
+            _disposed = true;
             if (disposing)
                 _inner.Dispose();
             base.Dispose(disposing);
+        }
+
+        private void Failed(CancellationToken cancellationToken)
+        {
+            if (_watching && !_disposed && !cancellationToken.IsCancellationRequested)
+                _peerEnded = true;
         }
 
         private int Received(ReadOnlySpan<byte> buffer, int read)

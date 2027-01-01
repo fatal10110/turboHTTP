@@ -11,8 +11,9 @@ namespace TurboHTTP.Tests.Integration
     /// #1474: on this runtime, an SslStream HTTP/2 connection fails when the server asks for a TLS 1.2 renegotiation
     /// (RFC 9113 section 9.2.1). Needs the server <c>Tools~/h2-interop/run.sh --serve-renegotiation</c> starts, named by
     /// <c>TURBOHTTP_H2_RENEGOTIATION_URL</c>; skipped without it. Where the runtime has no ALPN, h2 is never negotiated:
-    /// the test is skipped with "h2 not negotiated", which says nothing about the refusal. Every run that reaches the
-    /// server prints one <c>renegotiation-row:</c> line.
+    /// the test is skipped with "h2 not negotiated", which says nothing about the refusal. A run prints one
+    /// <c>renegotiation-row:</c> line, unless the TLS handshake, the TLS version or the first request fails: then the
+    /// test fails with that exception alone, which says nothing about the refusal either.
     /// </summary>
     [TestFixture]
     public class SslStreamRenegotiationTests

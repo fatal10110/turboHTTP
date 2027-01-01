@@ -92,7 +92,9 @@ namespace TurboHTTP.Tests.Integration
                 throw new InvalidOperationException("The server must negotiate TLS 1.2 (TLS 1.3 has no renegotiation): " + handshake);
 
             tap.WatchFromNow();
-            using var connection = new Http2Connection(tls, new Http2Options(), new StreamingOptions());
+            // No liveness PING: the server answers none while it waits, so a client that ignores it would look like a refusal.
+            var http2 = new Http2Options { PingInterval = TimeSpan.Zero };
+            using var connection = new Http2Connection(tls, http2, new StreamingOptions());
             await connection.InitializeAsync(ct).ConfigureAwait(false);
             await GetAsync(connection, host, port, "/first", ct).ConfigureAwait(false);
 
