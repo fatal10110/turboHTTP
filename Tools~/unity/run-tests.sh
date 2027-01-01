@@ -223,6 +223,7 @@ public class TurboHttpStandaloneTestBuild : ITestPlayerBuildModifier
             il2cpp ? ManagedStrippingLevel.High : ManagedStrippingLevel.Disabled);
         Debug.Log("TURBOHTTP_STANDALONE_BUILD target=" + options.target + " backend=" + (il2cpp ? "IL2CPP" : "Mono")
             + " stripping=" + PlayerSettings.GetManagedStrippingLevel(NamedBuildTarget.Standalone)
+            + " cpp=" + PlayerSettings.GetIl2CppCompilerConfiguration(NamedBuildTarget.Standalone)
             + " unity=" + Application.unityVersion);
         return options;
     }
