@@ -36,8 +36,11 @@ while [ $# -gt 0 ]; do
   shift
 done
 echo "fake editor log" > "$log"
+# The build hook logs the path before the build, which can leave partial output behind when it fails.
+printf 'TURBOHTTP_STANDALONE_PLAYER path=%s\r\n' "$player" >> "$log"
+mkdir -p "${player%/*}/il2cppOutput"
+echo partial > "${player%/*}/il2cppOutput/a.cpp"
 if [ "${FAKE_BUILD_FAILS:-0}" = 0 ]; then
-  printf 'TURBOHTTP_STANDALONE_PLAYER path=%s\r\n' "$player" >> "$log"
   echo exe > "$player"
   markers="$(sed -n 's/.*Path = @"\(.*\)";.*/\1/p' "$proj/Assets/TurboHttpPlayerMarkers/TurboHttpPlayerMarkerFile.cs")"
   echo "fake Player.log" > "$FAKE_PLAYER_LOG"
@@ -233,14 +236,18 @@ class WinPlayerGuardTests(unittest.TestCase):
         self.assertEqual(code, 2, out)
         self.assertIn("stopped while running test Ns.SocketTests.Echo", out)
         self.assertIn("run-tests: player: cannot list Windows processes", out)
+        [build] = self.builds()
+        self.assertIn(f"run-tests: player: build and symbols kept in {build} ", out)
         self.assertEqual(self.lines("kills"), [])
 
     def test_a_player_that_did_not_build_is_not_reported_as_a_hang(self):
         code, out = self.run_tests(FAKE_BUILD_FAILS="1", FAKE_NO_RESULTS="1", FAKE_UNITY_EXIT="3")
         self.assertEqual(code, 2, out)
-        self.assertNotIn("run-tests: player:", out)
+        self.assertNotIn("stopped", out)
+        self.assertNotIn("Player.log", out)
+        self.assertNotIn("kept", out)
         self.assertEqual(self.lines("kills"), [])
-        self.assertEqual(self.builds(), [])
+        self.assertEqual(self.builds(), [], "partial build output is removed")
 
     def test_a_player_that_died_still_gets_its_test_named_and_its_log_kept(self):
         code, out = self.run_tests(FAKE_NO_RESULTS="1", FAKE_UNITY_EXIT="2")
@@ -248,6 +255,8 @@ class WinPlayerGuardTests(unittest.TestCase):
         self.assertIn("stopped while running test Ns.SocketTests.Echo", out)
         self.assertIn("Player.log kept at", out)
         self.assertIn("run-tests: player: no player process of this run is left running", out)
+        [build] = self.builds()
+        self.assertIn(f"run-tests: player: build and symbols kept in {build} ", out)
 
     def test_an_interrupted_run_ends_its_player(self):
         code, out = self.hang(FAKE_INTERRUPT="1")

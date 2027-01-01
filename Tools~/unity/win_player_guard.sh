@@ -291,6 +291,11 @@ win_player_end() {
   fi
 }
 
+# Says where a build that stays on disk is.
+win_player_kept() {
+  echo "run-tests: player: build and symbols kept in $win_player_dir (delete it after the analysis)"
+}
+
 # Runs after the editor exited: $1 editor log, $2 1 when the run has results.
 win_player_guard() {
   local log="$1" have="$2" path pids i built
@@ -321,16 +326,19 @@ win_player_guard() {
   if ! pids="$(win_player_pids "$path" "${wsl_tries:-8}")"; then
     if [ "$built" = 1 ]; then win_player_phase; win_player_keep_log; fi
     echo "run-tests: player: cannot list Windows processes; check for a leftover $path by hand"
+    win_player_kept
     return 0
   fi
   if [ -z "$pids" ]; then
-    if [ "$have" = 1 ]; then
-      rm -rf "$win_player_dir" 2>/dev/null || true
-    elif [ "$built" = 1 ]; then
+    # Nothing to analyze in a run with results, or in the partial output of a build that failed.
+    if [ "$built" = 1 ]; then
       win_player_phase
       win_player_keep_log
+    else
+      rm -rf "$win_player_dir" 2>/dev/null || true
     fi
     echo "run-tests: player: no player process of this run is left running"
+    [ "$built" = 0 ] || win_player_kept
     return 0
   fi
   echo "run-tests: player: still running after the editor exited: PID $(echo "$pids" | tr '\n' ' ')($path)"
@@ -343,5 +351,5 @@ win_player_guard() {
   else
     win_player_end "$path"
   fi
-  echo "run-tests: player: build and symbols kept in $win_player_dir (delete it after the analysis)"
+  win_player_kept
 }
