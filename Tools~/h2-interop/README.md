@@ -143,6 +143,39 @@ export WSLENV="TURBOHTTP_H2_ROWS_URL:TURBOHTTP_H2_ROWS_ROOT/p"
 
 An in-process server that needs no extra process is #1209; the player-smoke rows are #1210.
 
+## Renegotiation row: a TLS 1.2 server that renegotiates (#1474)
+
+RFC 9113 section 9.2.1: an HTTP/2 client treats a TLS renegotiation as a connection error.
+`run.sh --serve-renegotiation <port>` starts `RenegotiationServer.cs`, a TLS 1.2, ALPN h2 server on `SslStream` that
+answers the first request of a connection and asks for a renegotiation on the second (Kestrel refuses to do that under
+HTTP/2). `--bind <address>` listens on an address a device can reach. It needs Linux or Windows: .NET cannot ask for a
+renegotiation on macOS. It prints the variable the Unity test reads and one line per connection step:
+
+```text
+TURBOHTTP_H2_RENEGOTIATION_URL=https://127.0.0.1:<port>
+renegotiation-server: <UTC time> connection <n> handshake completed: Tls12, ALPN h2 | none (the client offered no ALPN)
+renegotiation-server: <UTC time> connection <n> asks for a renegotiation (HelloRequest)
+renegotiation-server: <UTC time> connection <n> the client did NOT renegotiate: <reason> | the client RENEGOTIATED
+```
+
+`Tests/Runtime/Integration/SslStreamRenegotiationTests.cs` (compiled with `TURBOHTTP_INTEGRATION_TESTS`) connects with
+the options `SslStreamTlsProvider` builds and prints one `renegotiation-row: outcome=...` line. It reads the TLS record
+types on the socket, so the outcome does not depend on a runtime's exception text. Only `Refused` passes: the server
+asked, the client sent no handshake record and failed the connection before the server ended it. `Http2NotNegotiated`
+skips the test with `[env] h2 not negotiated` where the runtime has no ALPN (Unity's Mono, mono#12880) and fails it
+elsewhere. Every other outcome fails. When the TLS handshake, the TLS version or the first request fails, there is no
+such line: the test fails with that exception. Without the variable the test is skipped.
+
+```bash
+'Tools~/h2-interop/run.sh' --serve-renegotiation 18474           # terminal 1
+export TURBOHTTP_H2_RENEGOTIATION_URL=https://127.0.0.1:18474    # terminal 2
+export WSLENV="${WSLENV:+$WSLENV:}TURBOHTTP_H2_RENEGOTIATION_URL"  # a Windows editor driven from WSL
+'Tools~/unity/run-tests.sh' --platform PlayMode --integration --filter 'SslStreamRenegotiation'
+```
+
+The interop row `interop/kestrel/tls12-renegotiation` runs the same client on .NET 8 in every job, and once more with
+`AllowRenegotiation` on as the control: there the server must complete the renegotiation.
+
 ## Bidirectional soak (`--only soak`, #1343)
 
 A host-side soak, minutes long, run by hand: CI runs `run.sh` without `--only`, so it never runs there. No docker.
@@ -195,6 +228,7 @@ export PATH="$HOME/.dotnet:$PATH" DOTNET_ROOT="$HOME/.dotnet"
 'Tools~/h2-interop/run.sh' --only interop --no-shadow-build
 'Tools~/h2-interop/run.sh' --only interop --row /envoy/   # rows of one server (the others print "no row matches" and fail)
 'Tools~/h2-interop/run.sh' --serve 0                       # Kestrel for the Unity rows, until Ctrl+C (above)
+'Tools~/h2-interop/run.sh' --serve-renegotiation 0         # the renegotiating server for its Unity row (above)
 'Tools~/h2-interop/run.sh' --only soak                     # the bidirectional soak, 5 min (above)
 'Tools~/h2-interop/run.sh' --only soak -- --duration 180 --connections 1 --streams 100
 ```

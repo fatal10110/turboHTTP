@@ -35,6 +35,9 @@
     <Compile Include="$(RepoRoot)Tests/Runtime/Transport/Http2/Helpers/TestDuplexStream.cs" Link="Adversarial/TestDuplexStream.cs" />
     <Compile Include="$(RepoRoot)Tests/Runtime/Transport/Http2/Helpers/ReadSchedule.cs" Link="Adversarial/ReadSchedule.cs" />
     <Compile Include="$(RepoRoot)Tests/Runtime/Transport/Http2/Helpers/Http2CodecTestConveniences.cs" Link="Adversarial/Http2CodecTestConveniences.cs" />
+    <!-- The renegotiation row (#1474): the client the Unity fixture SslStreamRenegotiationTests runs. -->
+    <Compile Include="$(RepoRoot)Tests/Runtime/Integration/RenegotiationScenario.cs" Link="Integration/RenegotiationScenario.cs" />
+    <Compile Include="$(RepoRoot)Tests/Runtime/Integration/TlsRecordTap.cs" Link="Integration/TlsRecordTap.cs" />
     <Compile Include="$(RepoRoot)Tools~/tls-interop/TestPki.cs" Link="TestPki.cs" />
   </ItemGroup>
 </Project>

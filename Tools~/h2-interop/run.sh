@@ -14,6 +14,11 @@
 #   Tools~/h2-interop/run.sh --serve <port>         no rows: Kestrel on 127.0.0.1:<port> (0 = ephemeral), h2 and HTTP/1.1
 #                                                   over TLS with the per-run root, until Ctrl+C, for the Unity
 #                                                   HTTP/2-over-TLS rows (#885); prints TURBOHTTP_H2_ROWS_URL/_ROOT
+#   Tools~/h2-interop/run.sh --serve-renegotiation <port> [--bind <address>]
+#                                                   no rows: the TLS 1.2 server that asks an HTTP/2 client for a
+#                                                   renegotiation (#1474), until Ctrl+C, for the Unity renegotiation row;
+#                                                   prints TURBOHTTP_H2_RENEGOTIATION_URL. --bind (default 127.0.0.1):
+#                                                   an address a device can reach, e.g. 0.0.0.0
 #
 # Adversarial rows: Tests/Runtime/Transport/Http2/Adversarial (the NUnit suite runs the same scenarios in the
 # host editor) drive a real Http2Connection in memory with hostile frame sequences. Interop rows: the
@@ -34,6 +39,8 @@ row=()
 only=all
 shadow=1
 serve=""
+serve_mode=serve
+bind=127.0.0.1
 soak_args=()
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -41,14 +48,21 @@ while [ $# -gt 0 ]; do
     --only) only="$2"; shift 2 ;;
     --no-shadow-build) shadow=0; shift ;;
     --serve) serve="${2:-}"; shift 2 || { echo "run.sh: --serve takes a port" >&2; exit 2; } ;;
+    --serve-renegotiation)
+      serve_mode="serve-renegotiation"
+      serve="${2:-}"; shift 2 || { echo "run.sh: --serve-renegotiation takes a port" >&2; exit 2; } ;;
+    --bind) bind="${2:-}"; shift 2 || { echo "run.sh: --bind takes an address" >&2; exit 2; } ;;
     --) shift; soak_args=("$@"); break ;;
-    *) echo "usage: $0 [--only adversarial|interop|soak] [--row <filter>] [--no-shadow-build] [-- <soak options>] | --serve <port>" >&2; exit 2 ;;
+    *) echo "usage: $0 [--only adversarial|interop|soak] [--row <filter>] [--no-shadow-build] [-- <soak options>] | --serve <port> | --serve-renegotiation <port> [--bind <address>]" >&2; exit 2 ;;
   esac
 done
 case "$only" in all|adversarial|interop|soak) ;; *) echo "run.sh: --only takes adversarial, interop or soak" >&2; exit 2 ;; esac
 if [ ${#soak_args[@]} -gt 0 ] && [ "$only" != soak ]; then echo "run.sh: options after -- are for --only soak" >&2; exit 2; fi
+if [ "$bind" != 127.0.0.1 ] && [ "$serve_mode" != serve-renegotiation ]; then
+  echo "run.sh: --bind is for --serve-renegotiation" >&2; exit 2
+fi
 if [ -n "$serve" ]; then
-  case "$serve" in *[!0-9]*) echo "run.sh: --serve takes a port" >&2; exit 2 ;; esac
+  case "$serve" in *[!0-9]*) echo "run.sh: --$serve_mode takes a port" >&2; exit 2 ;; esac
   only=serve
 fi
 
@@ -73,6 +87,10 @@ if [ "$only" = serve ]; then
   rm -rf "$serve_dir"
   mkdir -p "$serve_dir"
   dotnet "$dll" generate "$serve_dir"
+  if [ "$serve_mode" = serve-renegotiation ]; then
+    # Read by Tests/Runtime/Integration/SslStreamRenegotiationTests.cs; WSLENV=TURBOHTTP_H2_RENEGOTIATION_URL for a Windows editor.
+    exec dotnet "$dll" serve-renegotiation "$serve_dir" "$serve" "$bind"
+  fi
   exec dotnet "$dll" serve "$serve_dir" "$serve"
 fi
 out="$PWD/.build/h2-interop/run"

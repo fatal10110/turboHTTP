@@ -10,6 +10,12 @@
 //                                                      Tests/Runtime/Integration/Http2TlsBackendRowTests.cs); prints
 //                                                      TURBOHTTP_H2_ROWS_URL and TURBOHTTP_H2_ROWS_ROOT, and one
 //                                                      "h2-server:" line per connection event (ConnectionLog.cs, #1914)
+//   serve-renegotiation <dir> [port] [address]         the TLS 1.2 server that asks each HTTP/2 client for a renegotiation
+//                                                      (RenegotiationServer.cs), until SIGINT/SIGTERM, for the Unity
+//                                                      renegotiation row (#1474, Tests/Runtime/Integration/
+//                                                      SslStreamRenegotiationTests.cs); address defaults to 127.0.0.1;
+//                                                      prints TURBOHTTP_H2_RENEGOTIATION_URL and one
+//                                                      "renegotiation-server:" line per connection step
 //   soak <dir> [--duration <s>] [--connections <n>] [--streams <n>] [--body-bytes <n>] [--socket-buffer <bytes>]
 //                                                      the bidirectional soak against in-process Kestrel with small
 //                                                      socket buffers (#1343, BidirectionalSoak.cs); minutes long,
@@ -22,6 +28,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using System.Net;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
@@ -52,6 +59,13 @@ namespace TurboHTTP.Tools.H2Interop
                     return await ServeAsync(Path.GetFullPath(args[1]), port).ConfigureAwait(false);
                 }
 
+                if (args.Length >= 2 && args.Length <= 4 && args[0] == "serve-renegotiation")
+                {
+                    int port = args.Length >= 3 ? int.Parse(args[2], CultureInfo.InvariantCulture) : 0;
+                    var address = args.Length == 4 ? IPAddress.Parse(args[3]) : IPAddress.Loopback;
+                    return await ServeRenegotiationAsync(Path.GetFullPath(args[1]), port, address).ConfigureAwait(false);
+                }
+
                 if (args.Length >= 2 && args[0] == "soak")
                     return await BidirectionalSoak.RunAsync(Path.GetFullPath(args[1]), args[2..]).ConfigureAwait(false);
 
@@ -68,7 +82,7 @@ namespace TurboHTTP.Tools.H2Interop
 
             Console.Error.WriteLine(
                 "usage: TurboHTTP.H2Interop adversarial [--row <filter>] | generate <dir> | interop <dir> <server> <port> [--row <filter>]" +
-                " | serve <dir> [port] | soak <dir> [options]");
+                " | serve <dir> [port] | serve-renegotiation <dir> [port] [address] | soak <dir> [options]");
             return 2;
         }
 
@@ -77,6 +91,33 @@ namespace TurboHTTP.Tools.H2Interop
         /// throwaway per-run certificate: only the test-anchor hook of the Unity rows trusts it.
         /// </summary>
         private static async Task<int> ServeAsync(string dir, int port)
+        {
+            await using var host = await KestrelHost.StartAsync(dir, port, allowHttp1: true, connectionLog: line =>
+                Console.WriteLine("h2-server: " + LogTime() + line)).ConfigureAwait(false);
+            Console.WriteLine("TURBOHTTP_H2_ROWS_URL=https://127.0.0.1:" + host.Port.ToString(CultureInfo.InvariantCulture));
+            Console.WriteLine("TURBOHTTP_H2_ROWS_ROOT=" + Path.Combine(dir, TurboHTTP.Tools.TlsInterop.TestPki.RootFile));
+            await WaitForStopSignalAsync().ConfigureAwait(false);
+            return 0;
+        }
+
+        /// <summary>
+        /// Runs <see cref="RenegotiationServer"/> until SIGINT or SIGTERM. Only the callback of the renegotiation row
+        /// accepts its throwaway certificate, whatever name the client used for this host.
+        /// </summary>
+        private static async Task<int> ServeRenegotiationAsync(string dir, int port, IPAddress address)
+        {
+            await using var server = RenegotiationServer.Start(dir, address, port, line =>
+                Console.WriteLine("renegotiation-server: " + LogTime() + line));
+            bool any = address.Equals(IPAddress.Any) || address.Equals(IPAddress.IPv6Any);
+            string host = any ? "<address of this host>" : new UriBuilder("https", address.ToString()).Host;
+            Console.WriteLine("TURBOHTTP_H2_RENEGOTIATION_URL=https://" + host + ":" + server.Port.ToString(CultureInfo.InvariantCulture));
+            await WaitForStopSignalAsync().ConfigureAwait(false);
+            return 0;
+        }
+
+        private static string LogTime() => DateTime.UtcNow.ToString("HH:mm:ss.fff'Z' ", CultureInfo.InvariantCulture);
+
+        private static async Task WaitForStopSignalAsync()
         {
             var stop = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             ConsoleCancelEventHandler onCancel = (_, e) =>
@@ -92,14 +133,8 @@ namespace TurboHTTP.Tools.H2Interop
             });
             try
             {
-                await using var host = await KestrelHost.StartAsync(dir, port, allowHttp1: true, connectionLog: line =>
-                    Console.WriteLine("h2-server: " + DateTime.UtcNow.ToString("HH:mm:ss.fff'Z' ", CultureInfo.InvariantCulture) + line))
-                    .ConfigureAwait(false);
-                Console.WriteLine("TURBOHTTP_H2_ROWS_URL=https://127.0.0.1:" + host.Port.ToString(CultureInfo.InvariantCulture));
-                Console.WriteLine("TURBOHTTP_H2_ROWS_ROOT=" + Path.Combine(dir, TurboHTTP.Tools.TlsInterop.TestPki.RootFile));
                 Console.WriteLine("serving until SIGINT (Ctrl+C) or SIGTERM");
                 await stop.Task.ConfigureAwait(false);
-                return 0;
             }
             finally
             {
