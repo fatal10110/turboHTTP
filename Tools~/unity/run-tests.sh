@@ -20,6 +20,10 @@
 # sends one result message per frame, and Windows draws a covered window at about one frame per second with vsync on.
 # --platform StandaloneOSX does the same with a macOS editor on a Mac (#286): results-StandaloneOSX-<backend>-<ts>.xml
 # (the standalone-macos cell) and the Player-StandaloneOSX baseline entries.
+# A Win64 player that hangs (#1309, win_player_guard.sh): the player is built under <cache>/players/<run id> and writes
+# running-test markers; one still running after the editor exited is reported with where it stopped ("run-tests:
+# player: stopped ..."), its Player.log and (with procdump, TURBOHTTP_PROCDUMP) a dump are kept, and that process, and
+# no other, is ended. The run's exit code is unchanged.
 #
 # WSL with a Windows editor: point UNITY_PATH at Unity.exe under /mnt/<drive>/... The package copy,
 # test project, results and log then live under %LOCALAPPDATA%\turbohttp (Unity cannot run a project
@@ -64,6 +68,8 @@ repo="$(cd "$(dirname "$0")/../.." && pwd)"
 . "$repo/Tools~/unity/wsl-interop.sh"
 # shellcheck source=Tools~/unity/unitask-project.sh
 . "$repo/Tools~/unity/unitask-project.sh"
+# shellcheck source=Tools~/unity/win_player_guard.sh
+. "$repo/Tools~/unity/win_player_guard.sh"
 platform=""; filter=""; category=""; integration=0; unitask=0; backend=""
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -225,6 +231,10 @@ public class TurboHttpStandaloneTestBuild : ITestPlayerBuildModifier
             + " stripping=" + PlayerSettings.GetManagedStrippingLevel(NamedBuildTarget.Standalone)
             + " cpp=" + PlayerSettings.GetIl2CppCompilerConfiguration(NamedBuildTarget.Standalone)
             + " unity=" + Application.unityVersion);
+        // Win64 (#1309): the player is built at this run's own path, so the run can tell its process from any other.
+        var p = Array.IndexOf(args, "-turbohttpPlayer");
+        if (p >= 0 && p + 1 < args.Length) options.locationPathName = args[p + 1];
+        Debug.Log("TURBOHTTP_STANDALONE_PLAYER path=" + options.locationPathName);
         return options;
     }
 }
@@ -243,9 +253,22 @@ if [ "$standalone" = 1 ]; then args+=(-buildTarget "$platform" -turbohttpBackend
 [ -n "$filter" ] && args+=(-testFilter "$filter")
 [ -n "$category" ] && args+=(-testCategory "$category")
 
+if [ "$platform" = StandaloneWindows64 ]; then
+  win_player_prepare "$proj" "$cache" "$run_name-$ts"
+  args+=(-turbohttpPlayer "$(topath "$win_player_exe")")
+  # An interrupted run ends its player too.
+  trap 'if [ "$win_player_armed" = 1 ]; then win_player_guard "$log" 0 || true; fi' EXIT
+fi
+
 # A Unity.exe that did not start (no log) is retried, then exit 5: never reported as compile errors (#355).
 wsl_unity_launch run-tests "$log" "$unity" "${args[@]}"
 code="$unity_code"
+
+if [ "$win_player_armed" = 1 ]; then
+  have_results=0
+  [ ! -f "$xml" ] || have_results=1
+  win_player_guard "$log" "$have_results" || echo "run-tests: player: the guard failed; check for a leftover test player"
+fi
 
 # Unity wrote the resolved packages before compiling: a moved tag or stale pin voids the run (#311).
 unitask_check_lock run-tests "$proj" "$log" || exit 2
