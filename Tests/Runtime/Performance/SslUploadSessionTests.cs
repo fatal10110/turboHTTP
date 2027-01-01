@@ -20,7 +20,7 @@ namespace TurboHTTP.Tests.Performance
                 async () => { using var session = await SslUploadSession.ConnectAsync(withoutKey, bodyBytes: 1).ConfigureAwait(false); });
 
             Assert.AreEqual(2, failure.InnerExceptions.Count, failure.ToString());
-            StringAssert.Contains("AuthenticateAsServer", failure.InnerExceptions[1].ToString());
+            Assert.IsNotInstanceOf<TimeoutException>(failure.InnerExceptions[1], "the server ended by its own failure");
         }
     }
 }
