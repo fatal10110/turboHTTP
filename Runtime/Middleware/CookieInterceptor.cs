@@ -127,8 +127,8 @@ namespace TurboHTTP.Middleware
 
         private static bool IsCrossSite(UHttpRequest request)
         {
-            return request.Metadata != null &&
-                   request.Metadata.TryGetValue(RequestMetadataKeys.IsCrossSiteRequest, out var crossSiteRaw) &&
+            return request.MetadataView != null &&
+                   request.MetadataView.TryGetValue(RequestMetadataKeys.IsCrossSiteRequest, out var crossSiteRaw) &&
                    crossSiteRaw is bool crossSiteBool &&
                    crossSiteBool;
         }

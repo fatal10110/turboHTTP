@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Collections;
 using System.Net;
 using System.Threading;
@@ -262,11 +263,24 @@ namespace TurboHTTP.Tests.UnityModule
                 var response = new UHttpResponse(
                     HttpStatusCode.OK,
                     new HttpHeaders(),
-                    new byte[] { 1, 2, 3 },
+                    new ReadOnlySequence<byte>(new byte[] { 1, 2, 3 }),
+                    new DisposalCounter(this),
                     TimeSpan.Zero,
                     request);
-                response.AttachRequestRelease(() => Interlocked.Increment(ref _disposals));
                 Assert.IsTrue(_pending.TrySetResult(response));
+            }
+
+            /// <summary>The body owner of the response: disposed once, by the response.</summary>
+            private sealed class DisposalCounter : IDisposable
+            {
+                private readonly Harness _owner;
+
+                public DisposalCounter(Harness owner)
+                {
+                    _owner = owner;
+                }
+
+                public void Dispose() => Interlocked.Increment(ref _owner._disposals);
             }
         }
     }

@@ -73,7 +73,7 @@ namespace TurboHTTP.Middleware
                             var name = field.Name;
                             if (!boundOrigin &&
                                 (SensitiveHeaders.IsOriginBound(name) ||
-                                 RedirectInterceptor.IsListedCrossOriginStrippedHeader(request.Metadata, name)))
+                                 RedirectInterceptor.IsListedCrossOriginStrippedHeader(request.MetadataView, name)))
                                 continue;
 
                             if (!_overrideExisting && request.Headers.Contains(name))

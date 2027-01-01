@@ -3,6 +3,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using NUnit.Framework;
 using TurboHTTP.Core;
+using TurboHTTP.Testing;
 
 namespace TurboHTTP.Tests.Core
 {
@@ -60,7 +61,8 @@ namespace TurboHTTP.Tests.Core
         public void ResponseDispose_OwnerDisposeThrows_StillReleasesRequestHold()
         {
             var owner = new ThrowingOwner();
-            var request = new UHttpRequest(HttpMethod.GET, new Uri("https://example.test/staged"));
+            using var client = new UHttpClient(new UHttpClientOptions { Transport = new MockTransport() });
+            var request = client.Get("https://example.test/staged");
             var response = new UHttpResponse(
                 System.Net.HttpStatusCode.OK,
                 new HttpHeaders(),
@@ -68,13 +70,14 @@ namespace TurboHTTP.Tests.Core
                 owner,
                 TimeSpan.Zero,
                 request);
-            var releases = 0;
-            response.AttachRequestRelease(() => releases++);
+            response.HoldRequest();
+            request.Dispose();
+            Assert.IsTrue(request.IsLeaseActive, "the response holds the request");
 
             RunIgnoringDisposeFailure(response.Dispose);
 
             Assert.AreEqual(1, owner.DisposeCalls);
-            Assert.AreEqual(1, releases, "the request hold is released even though the body owner threw");
+            Assert.IsFalse(request.IsLeaseActive, "the request hold is released even though the body owner threw");
         }
 
         private static BufferedResponseCollectorHandler StageResponse(ThrowingOwner owner, out RequestContext context)

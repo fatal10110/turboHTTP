@@ -91,7 +91,7 @@ namespace TurboHTTP.Middleware
 
             return async (request, handler, context, cancellationToken) =>
             {
-                if (!ResolveFollowRedirects(request.Metadata, _defaultFollowRedirects))
+                if (!ResolveFollowRedirects(request.MetadataView, _defaultFollowRedirects))
                 {
                     await next(request, handler, context, cancellationToken).ConfigureAwait(false);
                     return;
@@ -101,7 +101,7 @@ namespace TurboHTTP.Middleware
                     handler,
                     next,
                     request,
-                    ResolveOptions(request.Metadata),
+                    ResolveOptions(request.MetadataView),
                     context,
                     cancellationToken,
                     ResponseDiscardTimeout);
@@ -311,7 +311,7 @@ namespace TurboHTTP.Middleware
                 ? ResolveWithheldTrailerNames(source.WithheldTrailerNames, crossOrigin, crossOriginStrippedHeaders)
                 : null;
 
-            var metadata = CopyMetadata(source.Metadata);
+            var metadata = CopyMetadata(source.MetadataView);
 
             // RFC 6265bis section 5.2: a hop is cross-site when its target is not same-site (scheme
             // and registrable domain) with the chain's site for cookies, the first request of the
@@ -321,7 +321,7 @@ namespace TurboHTTP.Middleware
             var crossSite = siteForCookies != null
                 ? !CookieJar.IsSameSite(siteForCookies, targetUri)
                 : crossOrigin;
-            metadata[RequestMetadataKeys.IsCrossSiteRequest] = crossSite || IsCrossSite(source.Metadata);
+            metadata[RequestMetadataKeys.IsCrossSiteRequest] = crossSite || IsCrossSite(source.MetadataView);
 
             // Inner interceptors (DefaultHeadersInterceptor) see every name this chain treats as
             // origin-bound, including the ones configured on this interceptor (#1166).

@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -182,13 +183,32 @@ namespace TurboHTTP.Core
         /// </summary>
         internal void ApplyDefaultMetadata(UHttpRequest request)
         {
-            var metadata = request.Metadata;
+            AddDefaultMetadata(request.OwnMetadata());
+        }
+
+        /// <summary>
+        /// What <see cref="ApplyDefaultMetadata"/> gives a request that sets nothing. Every request of this client
+        /// shares it: read only.
+        /// </summary>
+        private Dictionary<string, object> GetDefaultRequestMetadata()
+        {
+            var shared = Volatile.Read(ref _defaultRequestMetadata);
+            if (shared != null)
+                return shared;
+
+            shared = new Dictionary<string, object>();
+            AddDefaultMetadata(shared);
+            return Interlocked.CompareExchange(ref _defaultRequestMetadata, shared, null) ?? shared;
+        }
+
+        private void AddDefaultMetadata(Dictionary<string, object> metadata)
+        {
             if (_followRedirectsMetadata != null && !metadata.ContainsKey(RequestMetadataKeys.FollowRedirects))
-                request.WithMetadata(RequestMetadataKeys.FollowRedirects, _followRedirectsMetadata);
+                metadata[RequestMetadataKeys.FollowRedirects] = _followRedirectsMetadata;
             if (_maxRedirectsMetadata != null && !metadata.ContainsKey(RequestMetadataKeys.MaxRedirects))
-                request.WithMetadata(RequestMetadataKeys.MaxRedirects, _maxRedirectsMetadata);
+                metadata[RequestMetadataKeys.MaxRedirects] = _maxRedirectsMetadata;
             if (!metadata.ContainsKey(RequestMetadataKeys.AllowCleartext))
-                request.WithMetadata(RequestMetadataKeys.AllowCleartext, _allowCleartextMetadata);
+                metadata[RequestMetadataKeys.AllowCleartext] = _allowCleartextMetadata;
 
             if (!metadata.ContainsKey(RequestMetadataKeys.ProxyDisabled) &&
                 !metadata.ContainsKey(RequestMetadataKeys.ProxySettings))
@@ -198,7 +218,7 @@ namespace TurboHTTP.Core
                 // client's settings for later requests. The dispatch resolves it for the URI actually sent
                 // (RequestProxyResolver.ResolveForDispatch, #832), and that send also reports an unusable
                 // environment proxy, so the request builder (Get, CreateRequest) never throws for it (#551).
-                request.WithMetadata(RequestMetadataKeys.ClientProxyPolicy, GetProxyPolicy());
+                metadata[RequestMetadataKeys.ClientProxyPolicy] = GetProxyPolicy();
             }
         }
 

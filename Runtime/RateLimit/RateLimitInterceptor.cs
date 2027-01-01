@@ -207,7 +207,7 @@ namespace TurboHTTP.RateLimit
 
         private static bool IsExempt(UHttpRequest request)
         {
-            return request.Metadata.TryGetValue(ExemptMetadataKey, out var value) && value is bool exempt && exempt;
+            return request.MetadataView.TryGetValue(ExemptMetadataKey, out var value) && value is bool exempt && exempt;
         }
 
         private static Dictionary<string, object> Milliseconds(string name, TimeSpan value)

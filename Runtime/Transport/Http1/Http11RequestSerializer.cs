@@ -1144,8 +1144,8 @@ namespace TurboHTTP.Transport.Http1
 
         private static bool IsProxyAbsoluteForm(UHttpRequest request)
         {
-            return request.Metadata != null &&
-                request.Metadata.TryGetValue(RequestMetadataKeys.ProxyAbsoluteForm, out var absoluteFormObj) &&
+            return request.MetadataView != null &&
+                request.MetadataView.TryGetValue(RequestMetadataKeys.ProxyAbsoluteForm, out var absoluteFormObj) &&
                 absoluteFormObj is bool useAbsoluteForm &&
                 useAbsoluteForm;
         }

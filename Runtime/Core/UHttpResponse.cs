@@ -86,8 +86,8 @@ namespace TurboHTTP.Core
 
         private ReadOnlySequence<byte> _body;
         private IDisposable _segmentedBodyOwner;
-        private readonly object _disposeCallbackGate = new object();
-        private Action _onDispose;
+        // Written once by HoldRequest, before the response is published; a flag instead of a delegate (#120).
+        private bool _holdsRequest;
         private int _disposed;
         // null until TryGetCharsetEncoding first runs, then the resolved Encoding or UnsupportedCharset.
         private object _charsetResolution;
@@ -517,26 +517,14 @@ namespace TurboHTTP.Core
             return $"{(int)StatusCode} {StatusCode} ({ElapsedTime.TotalMilliseconds:F0}ms)";
         }
 
-        internal void AttachRequestRelease(Action releaseAction)
+        /// <summary>
+        /// Keeps the lease of a client-created <see cref="Request"/> open until this response is disposed. Called
+        /// once, before anything else can see the response.
+        /// </summary>
+        internal void HoldRequest()
         {
-            if (releaseAction == null)
-                return;
-
-            var releaseImmediately = false;
-            lock (_disposeCallbackGate)
-            {
-                if (Volatile.Read(ref _disposed) != 0)
-                {
-                    releaseImmediately = true;
-                }
-                else
-                {
-                    _onDispose = (Action)Delegate.Combine(_onDispose, releaseAction);
-                }
-            }
-
-            if (releaseImmediately)
-                releaseAction();
+            _request.RetainForResponse();
+            _holdsRequest = true;
         }
 
         /// <summary>Finalizer: pooled buffers of a response that was not disposed are left to the garbage collector.</summary>
@@ -572,7 +560,7 @@ namespace TurboHTTP.Core
             // Release the detached body owner (for example SegmentedBuffer or an
             // ArrayPool-backed response-body owner).
             // A throwing owner (a custom DetachedBufferedBody owner) must not skip the request release
-            // below (#537), so the callback runs in finally and the owner's exception still surfaces.
+            // below (#537), so the release runs in finally and the owner's exception still surfaces.
             var owner = Interlocked.Exchange(ref _segmentedBodyOwner, null);
             try
             {
@@ -581,28 +569,21 @@ namespace TurboHTTP.Core
             finally
             {
                 _body = ReadOnlySequence<byte>.Empty;
-                InvokeDisposeCallback();
+                ReleaseRequest();
             }
         }
 
-        private void InvokeDisposeCallback()
+        private void ReleaseRequest()
         {
-            // IMPORTANT: Only invoke managed callbacks on the explicit-Dispose path.
-            // The _onDispose callback triggers ReleaseResponseHold -> TryCompleteLease,
-            // which disposes the request's owned body content (possibly returning pooled
-            // buffers under a lock). Invoking this from the finalizer thread risks deadlock
+            // IMPORTANT: Only on the explicit-Dispose path, which runs once (_disposed).
+            // ReleaseResponseHold -> TryCompleteLease disposes the request's owned body content (possibly
+            // returning pooled buffers under a lock). From the finalizer thread this risks deadlock
             // (finalizer blocked on a lock held by a GC-waiting thread) and accessing
             // partially-finalized objects. If the user forgets Dispose(), the request's
             // lease never completes and its owned body content is not disposed eagerly.
             // (The finalizer path returned above.)
-            Action callback;
-            lock (_disposeCallbackGate)
-            {
-                callback = _onDispose;
-                _onDispose = null;
-            }
-
-            callback?.Invoke();
+            if (_holdsRequest)
+                _request.ReleaseResponseHold();
         }
 
         private void ThrowIfDisposed()

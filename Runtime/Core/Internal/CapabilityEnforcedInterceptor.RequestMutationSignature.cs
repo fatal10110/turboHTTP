@@ -29,8 +29,8 @@ namespace TurboHTTP.Core.Internal
                 Timeout = request.Timeout;
                 HeaderCount = request.Headers?.Count ?? 0;
                 HeaderHash = ComputeHeadersHash(request.Headers);
-                MetadataCount = request.Metadata?.Count ?? 0;
-                MetadataHash = ComputeMetadataHash(request.Metadata);
+                MetadataCount = request.MetadataView?.Count ?? 0;
+                MetadataHash = ComputeMetadataHash(request.MetadataView);
             }
 
             public static RequestMutationSignature Capture(UHttpRequest request)

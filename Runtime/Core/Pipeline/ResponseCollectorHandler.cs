@@ -11,11 +11,16 @@ namespace TurboHTTP.Core
     /// <summary>
     /// An internal handler that buffers an <see cref="IResponseBodySource"/> into a <see cref="UHttpResponse"/>.
     /// </summary>
-    internal sealed class BufferedResponseCollectorHandler : IDispatchCollector
+    /// <remarks>
+    /// It is its own completion source instead of holding one: one object less per request (#120). Only the members
+    /// declared here complete it, each after claiming the outcome. It is never pooled: an interceptor or a late
+    /// transport callback can still hold it after the response was returned.
+    /// </remarks>
+    internal sealed class BufferedResponseCollectorHandler : TaskCompletionSource<UHttpResponse>, IDispatchCollector
     {
-        private readonly TaskCompletionSource<UHttpResponse> _tcs =
-            new TaskCompletionSource<UHttpResponse>(TaskCreationOptions.RunContinuationsAsynchronously);
-        private readonly object _completionGate = new object();
+        // The value of _outcome once one outcome has won.
+        private static readonly object Claimed = new object();
+
         private readonly CancellationToken _cancellationToken;
         private readonly long _maxBodyBytes;
 
@@ -27,14 +32,16 @@ namespace TurboHTTP.Core
         private const int EndProbeBytes = 256;
 
         private UHttpRequest _request;
-        private UHttpResponse _stagedResponse;
-        private bool _completionClaimed;
+        // null, then the staged UHttpResponse, then Claimed (also straight from null). It moves only through
+        // Interlocked, so exactly one caller claims the outcome, and that caller takes the staged response with it.
+        private object _outcome;
 
         internal BufferedResponseCollectorHandler(
             UHttpRequest request,
             RequestContext context,
             CancellationToken cancellationToken,
             long maxBodyBytes = UHttpClientOptions.DefaultMaxBufferedResponseBodySize)
+            : base(TaskCreationOptions.RunContinuationsAsynchronously)
         {
             _request = request;
             _ = context ?? throw new ArgumentNullException(nameof(context));
@@ -45,7 +52,7 @@ namespace TurboHTTP.Core
         /// <summary>
         /// Gets the task that completes with the fully collected HTTP response.
         /// </summary>
-        public Task<UHttpResponse> ResponseTask => _tcs.Task;
+        public Task<UHttpResponse> ResponseTask => Task;
 
         public UHttpRequestBody HeldRequestBody { get; set; }
 
@@ -74,7 +81,7 @@ namespace TurboHTTP.Core
 
             // Resolve before disposing the staged response: its Dispose runs the body owner and the
             // request-release callbacks (user code), and a throw there must not leave the task pending (#537).
-            _tcs.TrySetException(DispatchCompletion.ClassifyReportedError(error, _cancellationToken));
+            TrySetException(DispatchCompletion.ClassifyReportedError(error, _cancellationToken));
             stagedResponse?.Dispose();
         }
 
@@ -88,7 +95,7 @@ namespace TurboHTTP.Core
 
             // Resolve before disposing the staged response, so a throwing Dispose cannot leave the task
             // pending (#537).
-            _tcs.TrySetException(DispatchCompletion.ClassifyFailure(ex, _cancellationToken));
+            TrySetException(DispatchCompletion.ClassifyFailure(ex, _cancellationToken));
             stagedResponse?.Dispose();
         }
 
@@ -102,7 +109,7 @@ namespace TurboHTTP.Core
 
             // Resolve before disposing the staged response, so a throwing Dispose cannot leave the task
             // pending (#537).
-            _tcs.TrySetCanceled();
+            TrySetCanceled();
             stagedResponse?.Dispose();
         }
 
@@ -113,11 +120,11 @@ namespace TurboHTTP.Core
 
             if (stagedResponse != null)
             {
-                _tcs.TrySetResult(stagedResponse);
+                TrySetResult(stagedResponse);
                 return;
             }
 
-            _tcs.TrySetException(new InvalidOperationException(
+            TrySetException(new InvalidOperationException(
                 "Pipeline completed without delivering a response."));
         }
 
@@ -212,8 +219,6 @@ namespace TurboHTTP.Core
                     trailers = await body.GetTrailersAsync(_cancellationToken).ConfigureAwait(false);
 
                 UHttpResponse response = null;
-                bool retainedRequest = false;
-                bool attachedRequestRelease = false;
                 try
                 {
                     if (detached)
@@ -246,23 +251,13 @@ namespace TurboHTTP.Core
 
                     bufferedBody = null;
 
-                    if (_request.IsClientOwned)
-                    {
-                        _request.RetainForResponse();
-                        retainedRequest = true;
-                        response.AttachRequestRelease(_request.ReleaseResponseHold);
-                        attachedRequestRelease = true;
-                    }
-
+                    response.HoldRequest();
                     StageResponse(response);
                     response = null;
                 }
                 finally
                 {
-                    if (response != null)
-                        response.Dispose();
-                    if (retainedRequest && !attachedRequestRelease)
-                        _request.ReleaseResponseHold();
+                    response?.Dispose();
                 }
             }
             catch (Exception ex)
@@ -348,38 +343,22 @@ namespace TurboHTTP.Core
             if (response == null)
                 throw new ArgumentNullException(nameof(response));
 
-            var disposeResponse = false;
-            lock (_completionGate)
-            {
-                if (_completionClaimed || _stagedResponse != null)
-                {
-                    disposeResponse = true;
-                }
-                else
-                {
-                    _stagedResponse = response;
-                }
-            }
-
-            if (disposeResponse)
+            // A second response, or one that comes after the outcome, is not delivered.
+            if (Interlocked.CompareExchange(ref _outcome, response, null) != null)
                 response.Dispose();
         }
 
         private bool TryClaimCompletion(out UHttpResponse stagedResponse)
         {
-            lock (_completionGate)
+            var previous = Interlocked.Exchange(ref _outcome, Claimed);
+            if (ReferenceEquals(previous, Claimed))
             {
-                if (_completionClaimed)
-                {
-                    stagedResponse = null;
-                    return false;
-                }
-
-                _completionClaimed = true;
-                stagedResponse = _stagedResponse;
-                _stagedResponse = null;
-                return true;
+                stagedResponse = null;
+                return false;
             }
+
+            stagedResponse = (UHttpResponse)previous;
+            return true;
         }
     }
 }
