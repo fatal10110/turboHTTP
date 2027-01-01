@@ -291,7 +291,7 @@ def _named(*full_names):
 
 
 def _assembly(*names):
-    return lambda assembly, kind: any(assembly == n or assembly.startswith(n + ".") for n in names)
+    return lambda assembly, kind: assembly in names
 
 
 def _http2(assembly, kind):
@@ -302,10 +302,13 @@ DECODERS = ("IImageDecoder", "IAudioDecoder", "DecodedImage", "DecodedAudio", "D
             "StbImageSharpDecoder", "WavPcmDecoder", "AiffPcmDecoder", "NVorbisDecoder", "NLayerMp3Decoder")
 # (label, matcher, assemblies an unreadable one of which makes "not found" unknown; None: any of them)
 ROWS = (
-    ("#863 Unity types", _assembly("TurboHTTP.Unity"), ("TurboHTTP.Unity",)),
+    ("#863 TurboHTTP.Unity types", _assembly("TurboHTTP.Unity"), ("TurboHTTP.Unity",)),
+    # AlwaysLinkAssembly and a preserved startup hook (#1280) keep it in every player, so it has a row of its own.
+    ("#863 TurboHTTP.Unity.WebSocket types (expected present, always linked, #1280)",
+     _assembly("TurboHTTP.Unity.WebSocket"), ("TurboHTTP.Unity.WebSocket",)),
     ("#863 Testing types", _assembly("TurboHTTP.Testing"), ("TurboHTTP.Testing",)),
     ("#863 WebSocket.Transport types", _assembly("TurboHTTP.WebSocket.Transport"), ("TurboHTTP.WebSocket.Transport",)),
-    ("#872 Http2Connection, Http2Stream, HPACK types", _http2, None),
+    ("#872 Http2Connection, Http2Stream, HPACK types (expected present)", _http2, None),
     ("#1008 TurboHTTP.Unity.Decoders types",
      _named(*("TurboHTTP.Unity.Decoders." + name for name in DECODERS)), None),
     ("#1046 LiteJsonSerializer", _named("TurboHTTP.JSON.Lite.LiteJsonSerializer"), None),
@@ -331,7 +334,7 @@ def _state(assemblies, matcher, needed):
         shown = ", ".join(names[:12]) + (f", and {len(names) - 12} more" if len(names) > 12 else "")
         return f"present ({counts}; {shown})"
     unreadable = [name for name, types in assemblies.items()
-                  if types is None and (needed is None or any(name == n or name.startswith(n + ".") for n in needed))]
+                  if types is None and (needed is None or name in needed)]
     if unreadable:
         return f"unknown (unreadable: {', '.join(unreadable)})"
     return "absent"

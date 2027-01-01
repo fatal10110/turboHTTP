@@ -27,6 +27,7 @@ SHADOW_BIN = REPO / ".build" / "shadow" / "editor" / "bin" / "Debug" / "netstand
 APP = HERE / "player-smoke" / "Minimal" / "TurboHttpMinimalApp.cs"
 BUILDER = HERE / "player-smoke" / "Editor" / "TurboHttpPlayerBuild.cs"
 REAL_RSYNC = shutil.which("rsync")
+WEBSOCKET_ROW = "#863 TurboHTTP.Unity.WebSocket types (expected present, always linked, #1280)"
 
 
 def unity_dlls():
@@ -168,7 +169,7 @@ class ReaderTests(unittest.TestCase):
         self.assertIn(f"TurboHTTP.Unity.dll: {len(linker_types.DECODERS)};", table["#1008 TurboHTTP.Unity.Decoders types"])
         self.assertIn("TurboHTTP.Observability.dll: 3;", table["#1060 MonitorInterceptor, MonitorHandler, HttpMonitorEvent"])
         for name in ("Http2Connection", "Http2Stream", "HpackEncoder", "HpackDecoder"):
-            self.assertIn(name, table["#872 Http2Connection, Http2Stream, HPACK types"])
+            self.assertIn(name, table["#872 Http2Connection, Http2Stream, HPACK types (expected present)"])
         controls = [l for l in lines if "control, the app calls it" in l]
         self.assertEqual(len(controls), len(linker_types.CONTROLS))
         self.assertTrue(all(l.endswith(": present") for l in controls), controls)
@@ -179,8 +180,9 @@ class ReaderTests(unittest.TestCase):
             for name in ("Core", "Transport", "JSON"):
                 shutil.copy(self.bin / f"TurboHTTP.{name}.dll", folder)
             table = rows(report(folder, "--app", "minimal"))
-            for label in ("#863 Unity types", "#863 Testing types", "#863 WebSocket.Transport types",
-                          "#1008 TurboHTTP.Unity.Decoders types", "#1136 WebSocketHealthMonitor",
+            for label in ("#863 TurboHTTP.Unity types", WEBSOCKET_ROW, "#863 Testing types",
+                          "#863 WebSocket.Transport types", "#1008 TurboHTTP.Unity.Decoders types",
+                          "#1136 WebSocketHealthMonitor",
                           "#1060 MonitorInterceptor, MonitorHandler, HttpMonitorEvent"):
                 self.assertEqual(table[label], "absent", label)
             self.assertTrue(table["#1046 LiteJsonSerializer"].startswith("present ("), table)
@@ -193,9 +195,25 @@ class ReaderTests(unittest.TestCase):
             lines = report(folder, "--app", "minimal")
             self.assertIn("linker-types: TurboHTTP.Unity.dll: unreadable", lines)
             table = rows(lines)
-            self.assertEqual(table["#863 Unity types"], "unknown (unreadable: TurboHTTP.Unity)")
+            self.assertEqual(table["#863 TurboHTTP.Unity types"], "unknown (unreadable: TurboHTTP.Unity)")
+            self.assertEqual(table[WEBSOCKET_ROW], "absent")
             self.assertEqual(table["#863 Testing types"], "absent")
             self.assertTrue(table["#1008 TurboHTTP.Unity.Decoders types"].startswith("unknown ("), table)
+
+
+    def test_the_always_linked_websocket_assembly_is_not_counted_as_unity(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = pathlib.Path(tmp)
+            for name in ("Core", "Unity.WebSocket"):
+                shutil.copy(self.bin / f"TurboHTTP.{name}.dll", folder)
+            table = rows(report(folder, "--app", "minimal"))
+            self.assertEqual(table["#863 TurboHTTP.Unity types"], "absent")
+            self.assertTrue(table[WEBSOCKET_ROW].startswith("present (TurboHTTP.Unity.WebSocket.dll: "), table)
+
+            (folder / "TurboHTTP.Unity.WebSocket.dll").write_bytes(b"MZ")
+            table = rows(report(folder, "--app", "minimal"))
+            self.assertEqual(table["#863 TurboHTTP.Unity types"], "absent")
+            self.assertEqual(table[WEBSOCKET_ROW], "unknown (unreadable: TurboHTTP.Unity.WebSocket)")
 
 
 class UnreadableTests(unittest.TestCase):
