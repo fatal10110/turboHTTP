@@ -93,6 +93,12 @@ four, which took about 400 B from the gated 1 KiB HTTP/1.1 rows. This recording 
 such load `h1-get-32k-buffered` has two levels about 400 B apart (7950 and 8350 B), and the ungated
 `h1-post-5m-stream` two far more distant ones (11 KB and up to 66 KB); the code before the change shows the same two levels.
 
+It was re-recorded on 2027-01-01 (#120): requests share the client's default metadata until one changes it, and the
+buffered collector and the response no longer hold a completion source, two lock objects and a release delegate. That takes
+368 B from every buffered request, HTTP/1.1 and HTTP/2 alike; the other rows also moved with the work since the last
+recording. This recording had the lowest load average of three. Its latencies come from a slower machine than the last one's
+(small requests about three times higher): the code before the change, run alternately on that machine, is as slow.
+
 The in-Unity counterpart is `Tests/Runtime/Performance/StreamingBenchmarks.cs`: HTTP/1.1 only, budgets checked
 against references measured in the same run (advisory unless `TURBOHTTP_BENCH_GATE_LATENCY=1`).
 
