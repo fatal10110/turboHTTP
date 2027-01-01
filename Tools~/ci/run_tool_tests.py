@@ -17,7 +17,8 @@ import sys
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-TEST_DIRS = ("Tools~/agent-tools", "Tools~/ci", "Tools~/autobahn", "Tools~/unity", ".github/issue-seed")
+TEST_DIRS = ("Tools~/agent-tools", "Tools~/ci", "Tools~/autobahn", "Tools~/release", "Tools~/unity",
+             ".github/issue-seed")
 # The longest files start first, so that none of them is left running alone at the end.
 SLOW = ("test_shadow_build_tests.py", "test_android_suspend.py", "test_android_device.py", "test_android_bounds.py",
         "test_unitask_player.py")

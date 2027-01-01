@@ -47,3 +47,13 @@ jobs:
           case "$TAG" in *-*) prerelease=(--prerelease) ;; esac
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "TurboHTTP ${TAG#v}" --notes-file "$RUNNER_TEMP/notes.md" "${prerelease[@]}"
+
+      # Last, and only an attachment: the tag and the Release above already exist, so a failure here
+      # leaves both in place. Do it by hand then (release-checklist.md, "Asset Store copy").
+      - name: Attach the Asset Store package
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          zip=$(python3 'Tools~/release/store_package.py' "$TAG" --out "$RUNNER_TEMP/store")
+          gh release upload "$TAG" "$zip" --repo "$GITHUB_REPOSITORY"
