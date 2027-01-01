@@ -8,6 +8,18 @@
 #       [--bouncycastle] [--background] [--network]
 #     Tools~/unity/build-player.sh --target android-il2cpp [--bouncycastle] --run [--serial <adb serial>] [--arch arm64|armv7|x86_64] [--network] [--suspend]
 #     Tools~/unity/build-player.sh --target android-il2cpp [--bouncycastle] --apk <built APK> [--serial <adb serial>] [--network] [--suspend]
+#     Tools~/unity/build-player.sh --target win64-mono|win64-il2cpp|android-il2cpp --minimal [--no-bootstrap] [--stripping ...] [--run ...]
+#
+# --minimal builds, in place of the smoke, player-smoke/Minimal/: an app that only sends one GET (to a loopback
+# server inside the player) through MetricsInterceptor and builds a request with WithJsonBody(string), without
+# TURBOHTTP_DEV_HARNESS, so the player holds what such an app ships. --no-bootstrap sets TURBOHTTP_NO_BOOTSTRAP
+# (TurboHTTP.Complete is left out and the app registers the transport itself); every other build removes it.
+# TurboHTTP.Core/Transport/JSON/Observability must be in it, and Complete unless --no-bootstrap.
+#
+# After every build, linker_types.py lists the TurboHTTP types left in each assembly with the IL size per
+# assembly and namespace and the HTTP/2 share of TurboHTTP.Transport (#872), and for --minimal the table of
+# types expected to be absent, one row per issue (#863 #872 #1008 #1046 #1060 #1136). The report is printed,
+# kept as <build dir>/linker-report.txt (every type: linker-types.txt) and fails nothing.
 #
 # The project gets Tools~/unity/player-smoke/ as Assets/TurboHttpSmoke/; the smoke itself has no .asmdef
 # (it compiles into Assembly-CSharp) and only H2Rows/ is its own assembly. TurboHttpPlayerSmoke.cs runs the rows of TurboHttpSmokeRows.cs WITHOUT any EnsureRegistered() call
@@ -25,7 +37,7 @@
 # never a release artifact.
 #
 # Checks: TurboHTTP.Core/Transport/WebSocket.Transport/Unity.WebSocket/Complete/JSON/Retry/Auth are in every
-# build (Unity.WebSocket although the smoke never references it: its AlwaysLinkAssembly root, #1280).
+# smoke build (Unity.WebSocket although the smoke never references it: its AlwaysLinkAssembly root, #1280).
 # Without --bouncycastle, TurboHTTP.Transport.BouncyCastle and TurboHTTP.SecureProtocol are absent from
 # every build at every stripping level (IL2CPP: the linker output, Library/Bee/artifacts/*/ManagedStripped;
 # Mono: <name>_Data/Managed; #8 AC2, #196 AC1): both asmdefs are constrained by TURBOHTTP_BOUNCYCASTLE, so
@@ -89,8 +101,9 @@ repo="$(cd "$(dirname "$0")/../.." && pwd)"
 # shellcheck source=Tools~/unity/android-adb.sh
 . "$repo/Tools~/unity/android-adb.sh"
 target=""; stripping=""; bouncycastle=0; background=0; run=0; network=0; suspend=0; serial=""; arch=""; apk=""
+minimal=0; nobootstrap=0
 usage="usage: $0 --target win64-mono|win64-il2cpp|android-il2cpp [--stripping Disabled|Low|Medium|High]
-       [--bouncycastle] [--background] [--network]
+       [--bouncycastle] [--background] [--network] [--minimal [--no-bootstrap]]
        [--run] [--serial <adb serial>] [--arch arm64|armv7|x86_64] [--apk <built APK>] [--suspend]   (the last five: android-il2cpp)"
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -109,6 +122,8 @@ while [ $# -gt 0 ]; do
     --run) run=1; shift ;;
     --network) network=1; shift ;;
     --suspend) suspend=1; shift ;;
+    --minimal) minimal=1; shift ;;
+    --no-bootstrap) nobootstrap=1; shift ;;
     *) echo "$usage" >&2; exit 2 ;;
   esac
 done
@@ -148,6 +163,15 @@ case "$suspend_s" in ''|*[!0-9]*) echo "build-player: TURBOHTTP_SMOKE_SUSPEND_S 
 # 5 s or more tells a frozen process (gap about the freeze) from a running one (gap below half of it).
 if [ "$suspend" = 1 ] && [ "$suspend_s" -lt 5 ]; then
   echo "build-player: --suspend needs TURBOHTTP_SMOKE_SUSPEND_S of at least 5 s (a running process shows a 2 s ping gap), got $suspend_s" >&2; exit 2
+fi
+if [ "$nobootstrap" = 1 ] && [ "$minimal" = 0 ]; then
+  echo "build-player: --no-bootstrap applies to --minimal (the smoke asserts the bootstrap's registrations)" >&2; exit 2
+fi
+if [ "$minimal" = 1 ] && [ "$bouncycastle$background$network$suspend" != 0000 ]; then
+  echo "build-player: --minimal takes none of --bouncycastle, --background, --network, --suspend (they are the smoke's)" >&2; exit 2
+fi
+if [ "$minimal" = 1 ] && [ -n "$apk" ]; then
+  echo "build-player: --minimal does not apply to --apk (the APK is already built)" >&2; exit 2
 fi
 if [ -n "$apk" ] && [ ! -s "$apk" ]; then echo "build-player: --apk $apk: no such APK" >&2; exit 2; fi
 
@@ -694,6 +718,8 @@ if [ -n "$explicit_stripping" ] && [ "$stripping" != "$strip_default" ]; then
 fi
 if [ "$bouncycastle" = 1 ]; then variant="$variant-bc"; else variant="$variant-nobc"; fi
 [ "$background" = 1 ] && variant="$variant-bg"
+[ "$minimal" = 1 ] && variant="$variant-min"
+[ "$nobootstrap" = 1 ] && variant="$variant-nobootstrap"
 out="$work/builds/$variant-$(date +%Y%m%d-%H%M%S)"
 mkdir -p "$out"
 
@@ -714,8 +740,17 @@ if [ ! -d "$proj/ProjectSettings" ]; then
     "$unity" -batchmode -nographics -quit -createProject "$(topath "$proj")" -logFile "$(topath "$work/create.log")"
   [ "$unity_code" = 0 ] || { echo "build-player: creating $proj failed (Unity exit $unity_code); see $work/create.log" >&2; exit 2; }
 fi
-mkdir -p "$proj/Assets/TurboHttpSmoke"
-rsync -a --delete --exclude='*.meta' --exclude='Smoke.unity' "$repo/Tools~/unity/player-smoke/" "$proj/Assets/TurboHttpSmoke/"
+# One app per project: both are Assembly-CSharp, so the other one's sources must be gone.
+appdir="$proj/Assets/TurboHttpSmoke"
+if [ "$minimal" = 1 ]; then
+  rm -rf "$appdir"
+  mkdir -p "$appdir"
+  rsync -a --exclude='*.meta' "$repo/Tools~/unity/player-smoke/Editor" "$repo/Tools~/unity/player-smoke/Minimal" "$appdir/"
+else
+  mkdir -p "$appdir"
+  rm -rf "$appdir/Minimal"
+  rsync -a --delete --exclude='*.meta' --exclude='Smoke.unity' --exclude='/Minimal/' "$repo/Tools~/unity/player-smoke/" "$appdir/"
+fi
 python3 - "$proj/Packages/manifest.json" "$(topath "$pkg")" <<'PY'
 import json, sys
 path, pkg = sys.argv[1], sys.argv[2]
@@ -726,7 +761,8 @@ PY
 # The opt-in defines on or off for the target's group, before Unity starts, so the Editor and the
 # player compile see the same defines (TurboHttpPlayerBuild re-checks TURBOHTTP_BOUNCYCASTLE and TURBOHTTP_DEV_HARNESS).
 python3 - "$proj/ProjectSettings/ProjectSettings.asset" "$group" \
-  "TURBOHTTP_BOUNCYCASTLE=$bouncycastle" "TURBOHTTP_BACKGROUND_NETWORKING=$background" "TURBOHTTP_DEV_HARNESS=1" <<'PY'
+  "TURBOHTTP_BOUNCYCASTLE=$bouncycastle" "TURBOHTTP_BACKGROUND_NETWORKING=$background" \
+  "TURBOHTTP_DEV_HARNESS=$((1 - minimal))" "TURBOHTTP_NO_BOOTSTRAP=$nobootstrap" <<'PY'
 import re, sys
 path, group = sys.argv[1], sys.argv[2]
 wanted = dict(arg.split("=") for arg in sys.argv[3:])
@@ -764,7 +800,7 @@ echo "build-player: $variant -> $out"
 wsl_unity_launch build-player "$log" \
   "$unity" -batchmode -nographics -projectPath "$(topath "$proj")" -buildTarget "$buildtarget" \
   -executeMethod TurboHttpPlayerBuild.Build -smokeTarget "$target" -smokeOutput "$(topath "$out/$product")" \
-  -smokeBouncyCastle "$bouncycastle" -smokeArch "${arch:-arm64}" -smokeStripping "$stripping" -logFile "$(topath "$log")"
+  -smokeBouncyCastle "$bouncycastle" -smokeMinimal "$minimal" -smokeNoBootstrap "$nobootstrap" -smokeArch "${arch:-arm64}" -smokeStripping "$stripping" -logFile "$(topath "$log")"
 code="$unity_code"
 grep -E "TURBOHTTP_BUILD|error CS[0-9]+" "$log" | head -20 || true
 
@@ -793,9 +829,24 @@ if [ -z "$managed" ] || [ ! -d "$managed" ]; then
 fi
 echo "build-player: assemblies in $managed:"
 for f in "$managed"/TurboHTTP*.dll; do [ -f "$f" ] && echo "  ${f##*/}"; done
+# Report only (#863 #872 #1008 #1046 #1060 #1136): it never changes the result.
+app=smoke; [ "$minimal" = 1 ] && app=minimal
+echo "build-player: linker report (stripping $stripping), kept in $out/linker-report.txt:"
+python3 -I "$repo/Tools~/unity/linker_types.py" "$managed" --app "$app" --types "$out/linker-types.txt" |
+  tee "$out/linker-report.txt" || echo "build-player: the linker report failed (report only, the result does not change)"
 has() { [ -f "$managed/$1.dll" ]; }
-for asm in TurboHTTP.Core TurboHTTP.Transport TurboHTTP.WebSocket.Transport TurboHTTP.Unity.WebSocket TurboHTTP.Complete \
-           TurboHTTP.JSON TurboHTTP.Retry TurboHTTP.Auth; do
+if [ "$minimal" = 1 ]; then
+  required="TurboHTTP.Core TurboHTTP.Transport TurboHTTP.JSON TurboHTTP.Observability"
+  if [ "$nobootstrap" = 0 ]; then
+    required="$required TurboHTTP.Complete"
+  elif has TurboHTTP.Complete; then
+    echo "build-player: FAIL TurboHTTP.Complete.dll present with TURBOHTTP_NO_BOOTSTRAP"; fail=1
+  fi
+else
+  required="TurboHTTP.Core TurboHTTP.Transport TurboHTTP.WebSocket.Transport TurboHTTP.Unity.WebSocket TurboHTTP.Complete
+    TurboHTTP.JSON TurboHTTP.Retry TurboHTTP.Auth"
+fi
+for asm in $required; do
   has "$asm" || { echo "build-player: FAIL $asm.dll missing"; fail=1; }
 done
 if [ "$bouncycastle" = 1 ]; then

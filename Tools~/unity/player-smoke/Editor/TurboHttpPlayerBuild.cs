@@ -3,9 +3,10 @@
 //   -executeMethod TurboHttpPlayerBuild.Build -smokeTarget <target> -smokeOutput <path> -smokeBouncyCastle 0|1
 //     [-smokeArch arm64|armv7|x86_64]   (Android only: x86_64 is for the emulators; default arm64)
 //     [-smokeStripping Disabled|Low|Medium|High]   (default High for IL2CPP, Disabled for Mono)
+//     [-smokeMinimal 0|1] [-smokeNoBootstrap 0|1]   (--minimal: the app is Minimal/, without H2Rows/ and the harness)
 // It sets the scripting backend and managed stripping level for the target, checks that the
-// TURBOHTTP_BOUNCYCASTLE define matches the request (the script writes it into ProjectSettings
-// before Unity starts), builds one empty scene, copies the generated TurboHTTP link.xml next to
+// TURBOHTTP_BOUNCYCASTLE, TURBOHTTP_DEV_HARNESS and TURBOHTTP_NO_BOOTSTRAP defines match the request (the script
+// writes them into ProjectSettings before Unity starts), builds one empty scene, copies the generated TurboHTTP link.xml next to
 // the build (Temp/ is deleted on exit) and exits 0 on a successful build, 1 otherwise.
 using System;
 using System.IO;
@@ -20,6 +21,7 @@ public static class TurboHttpPlayerBuild
     private const string Define = "TURBOHTTP_BOUNCYCASTLE";
     // Compiles the InternalsVisibleTo grant and the test trust anchor H2Rows/ needs (#869, #924).
     private const string HarnessDefine = "TURBOHTTP_DEV_HARNESS";
+    private const string NoBootstrapDefine = "TURBOHTTP_NO_BOOTSTRAP";
     private const string ScenePath = "Assets/TurboHttpSmoke/Smoke.unity";
 
     public static void Build()
@@ -45,6 +47,8 @@ public static class TurboHttpPlayerBuild
         var smokeArch = Arg("-smokeArch");
         var x86_64 = smokeArch == "x86_64";
         var strippingArg = Arg("-smokeStripping");
+        var minimal = Arg("-smokeMinimal") == "1";
+        var noBootstrap = Arg("-smokeNoBootstrap") == "1";
 
         BuildTarget buildTarget;
         BuildTargetGroup group;
@@ -80,10 +84,18 @@ public static class TurboHttpPlayerBuild
             return 1;
         }
 
-        if (!defines.Split(';').Contains(HarnessDefine))
+        // The smoke needs the harness for H2Rows/; the minimal app is measured without it.
+        if (defines.Split(';').Contains(HarnessDefine) == minimal)
         {
-            Debug.LogError("TURBOHTTP_BUILD error " + HarnessDefine + " is not set for " + group + " (defines '" +
-                           defines + "'): H2Rows/ needs it");
+            Debug.LogError("TURBOHTTP_BUILD error " + HarnessDefine + " is " + (minimal ? "set" : "not set") +
+                           " for " + group + " (defines '" + defines + "'), expected the opposite");
+            return 1;
+        }
+
+        if (defines.Split(';').Contains(NoBootstrapDefine) != noBootstrap)
+        {
+            Debug.LogError("TURBOHTTP_BUILD error " + NoBootstrapDefine + " is " + (noBootstrap ? "not set" : "set") +
+                           " for " + group + " (defines '" + defines + "'), expected the opposite");
             return 1;
         }
 
