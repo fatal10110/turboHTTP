@@ -18,14 +18,19 @@ namespace TurboHTTP.Tests.Files
     /// #954: the peak memory of a download to a file does not grow with the body. The bound is proved from what the
     /// download holds while it runs (rented arrays, the arrays it reads into, bytes read and not yet in the file),
     /// sampled at every body read, so no result depends on when the garbage collector runs. The managed heap is
-    /// measured in a separate test, and only logged. A Unity run downloads through DownloadToTempCacheAsync; the
-    /// .NET harness through the two calls that helper makes.
+    /// measured in a separate test, and only logged; there the .NET harness also bounds every byte allocated. A Unity
+    /// run downloads through DownloadToTempCacheAsync; the .NET harness through the two calls that helper makes.
     /// </summary>
     [TestFixture]
     public class DownloadPeakMemoryTests
     {
         private const int Mebibyte = 1024 * 1024;
 
+#if NETCOREAPP
+        // Room for the client, the tasks and the file stream; far below the body the heap test downloads.
+        private const long MaxDownloadAllocatedBytes = 8 * Mebibyte;
+
+#endif
         // The pooled transfer buffer and the file stream's own buffer.
         private const long FixedBufferBytes = 2 * StreamingFileWriter.TransferBufferSize;
 
@@ -125,6 +130,7 @@ namespace TurboHTTP.Tests.Files
         }
 
         // For a host or device run: the heap includes garbage not yet collected, so nothing is asserted on it.
+        // The harness also bounds every byte the download allocates, which sees a copy of the body kept on the side.
         [TestCase(32)]
         public void DownloadToTempCacheAsync_LogsTheManagedHeapWhileItRuns(int mebibytes)
         {
@@ -134,7 +140,15 @@ namespace TurboHTTP.Tests.Files
             var source = new SampledBodySource(length,
                 (destination, delivered) => peak = Math.Max(peak, GC.GetTotalMemory(false)));
 
+#if NETCOREAPP
+            var allocatedBefore = GC.GetTotalAllocatedBytes(true);
+#endif
             var path = Download(source);
+#if NETCOREAPP
+            var allocated = GC.GetTotalAllocatedBytes(true) - allocatedBefore;
+            Report("download_file_allocated_" + mebibytes + "mb", allocated);
+            Assert.Less(allocated, MaxDownloadAllocatedBytes, "bytes allocated while the body was downloaded");
+#endif
 
             Assert.AreEqual(length, new FileInfo(path).Length);
             Report("download_file_heap_before_" + mebibytes + "mb", before);

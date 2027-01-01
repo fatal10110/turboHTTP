@@ -30,17 +30,27 @@ namespace TurboHTTP.Tests.UnityModule
         private const float WaitBoundSeconds = 30f;
 
         private AudioClipPipelineOptions _originalAudioOptions;
+        private int _vSyncCount;
+        private int _targetFrameRate;
 
         [SetUp]
         public void SetUp()
         {
             DecoderRegistry.ResetStaticState();
             _originalAudioOptions = AudioClipHandler.GetOptions();
+
+            // Under a vsync or frame-rate cap, main-thread work fits in a frame's wait and no frame gets longer.
+            _vSyncCount = QualitySettings.vSyncCount;
+            _targetFrameRate = Application.targetFrameRate;
+            QualitySettings.vSyncCount = 0;
+            Application.targetFrameRate = Application.isMobilePlatform ? 120 : -1;
         }
 
         [TearDown]
         public void TearDown()
         {
+            QualitySettings.vSyncCount = _vSyncCount;
+            Application.targetFrameRate = _targetFrameRate;
             AudioClipHandler.Configure(_originalAudioOptions);
             DecoderRegistry.ResetStaticState();
         }
