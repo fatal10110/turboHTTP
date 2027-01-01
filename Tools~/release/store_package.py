@@ -85,14 +85,16 @@ def resolve(root, ref):
         raise StoreError(f"{ref!r} is not a tag or commit")
     tag = ref[len("refs/tags/"):] if ref.startswith("refs/tags/") else ref
     try:
-        return git(root, "rev-parse", "--verify", "--quiet", f"refs/tags/{tag}^{{commit}}").decode().strip(), tag
+        # An exact ref lookup: rev-parse alone also takes `v1.2.3~1` or `v1.2.3^0`, which GitHub has no page for.
+        git(root, "show-ref", "--verify", "--quiet", f"refs/tags/{tag}")
+        ref, link_ref = f"refs/tags/{tag}", tag
     except StoreError:
-        pass
+        link_ref = None
     try:
         commit = git(root, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}").decode().strip()
     except StoreError:
         raise StoreError(f"{ref!r} is not a tag or commit of {root}") from None
-    return commit, commit
+    return commit, link_ref or commit
 
 
 def read_tree(root, commit):

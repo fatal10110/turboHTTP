@@ -200,11 +200,14 @@ class Links(Repo):
 
     def test_a_commit_links_to_its_full_id(self):
         commit = git(self.root, "rev-parse", "HEAD")
-        code, path, err = self.cli("HEAD", "out")
-        self.assertEqual(code, 0, err)
-        self.assertEqual(os.path.basename(path), f"TurboHTTP-{commit[:12]}-asset-store.zip")
-        with zipfile.ZipFile(path) as z:
-            self.assertIn(f"{REPO}/blob/{commit}/CONTRIBUTING.md", z.read(P + "README.md").decode())
+        # A commit written relative to a tag is a commit: GitHub has no `v1.2.3^0`.
+        for number, ref in enumerate(("HEAD", "v1.2.3^0", "v1.2.3^{}", "refs/tags/v1.2.3~0")):
+            with self.subTest(ref=ref):
+                code, path, err = self.cli(ref, f"out{number}")
+                self.assertEqual(code, 0, err)
+                self.assertEqual(os.path.basename(path), f"TurboHTTP-{commit[:12]}-asset-store.zip")
+                with zipfile.ZipFile(path) as z:
+                    self.assertIn(f"{REPO}/blob/{commit}/CONTRIBUTING.md", z.read(P + "README.md").decode())
 
 
 class Refused(Repo):
