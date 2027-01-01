@@ -36,13 +36,17 @@ wsl_exit_if_interop() {
   if [ "$1" = "$wsl_interop_exit" ]; then wsl_interop_unavailable "$2" "$3"; fi
 }
 
-# Runs cmd.exe /c "$1" once from a Windows directory (no UNC warning), bounded by timeout where it exists, and
-# prints its output without \r. Fails when cmd.exe fails.
-wsl_cmd() {
-  local bound=()
-  if command -v timeout >/dev/null 2>&1; then bound=(timeout 60); fi
-  (cd /mnt/c 2>/dev/null || :; ${bound[@]+"${bound[@]}"} cmd.exe /c "$1") 2>/dev/null | tr -d '\r'
+# Runs a Windows program ("$@" after $1) once from a Windows directory (no UNC warning), bounded to $1 seconds where
+# timeout exists, and prints its output without \r. Fails when the program fails (under pipefail).
+wsl_run() {
+  local seconds="$1" bound=()
+  shift
+  if command -v timeout >/dev/null 2>&1; then bound=(timeout "$seconds"); fi
+  (cd /mnt/c 2>/dev/null || :; ${bound[@]+"${bound[@]}"} "$@") 2>/dev/null | tr -d '\r'
 }
+
+# Runs cmd.exe /c "$1" once (wsl_run, 60 s).
+wsl_cmd() { wsl_run 60 cmd.exe /c "$1"; }
 
 # True when Windows answers one cmd.exe call now: tells an interop outage from a Windows tool's own error.
 wsl_interop_up() {
