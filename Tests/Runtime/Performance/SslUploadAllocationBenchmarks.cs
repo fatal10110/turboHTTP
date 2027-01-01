@@ -23,13 +23,14 @@ namespace TurboHTTP.Tests.Performance
         [UnityTest]
         public IEnumerator AllocatedBytesPerUpload()
         {
+            // First: a skip inside Calibrate does not resume this iterator, so no `using` of it would run.
+            using var meter = new AllocationMeter();
+            yield return meter.Calibrate();
+
             var certificate = SslUploadWriteSizeBenchmarks.LoadCertificate();
             using var session = AssertAsync.Run(
                 () => SslUploadSession.ConnectAsync(certificate, SslUploadWriteSizeBenchmarks.BodyBytes));
             session.Inner.DropWrites = true;
-
-            using var meter = new AllocationMeter();
-            yield return meter.Calibrate();
 
             foreach (var writeBytes in SslUploadWriteSizeBenchmarks.WriteSizes)
             {

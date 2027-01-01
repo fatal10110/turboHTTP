@@ -6,7 +6,6 @@ using System.Security.Cryptography.X509Certificates;
 using NUnit.Framework;
 using TurboHTTP.Tests.Transport;
 using TurboHTTP.Tests.Transport.Tls;
-using TurboHTTP.Transport;
 
 namespace TurboHTTP.Tests.Performance
 {
@@ -16,7 +15,8 @@ namespace TurboHTTP.Tests.Performance
     /// more than 32 KiB at a time over <see cref="SslStream"/>. Report only: no time or size fails a run.
     /// </summary>
     /// <remarks>
-    /// The writes are the calls the HTTP/1.1 serializer makes, without TurboHTTP around them. The server decrypts in
+    /// The writes are the calls the HTTP/1.1 serializer makes, without TurboHTTP around them, so how the package was
+    /// compiled does not matter to these rows. The server decrypts in
     /// the same process, so the throughput is that of the slower side. The managed bytes per upload come from
     /// <see cref="AllocatedBytesPerUpload"/> on .NET and from <c>SslUploadAllocationBenchmarks</c> in Unity, whose
     /// counter works per frame.
@@ -118,7 +118,7 @@ namespace TurboHTTP.Tests.Performance
                 "[Bench][#1989] ssl-upload-alloc body=5MiB write={0} {1} alloc_b_upload={2} idle_b={3} "
                 + "largest_inner_write_b={4} counter=\"{5}\"",
                 Label(writeBytes),
-                BenchRuntime.Describe(typeof(RawSocketTransport)),
+                BenchRuntime.Describe(),
                 allocatedBytes,
                 idleBytes,
                 largestInnerWrite,
@@ -151,7 +151,7 @@ namespace TurboHTTP.Tests.Performance
                     "[Bench][#1989] ssl-upload body=5MiB write={0} {1} uploads={2} best_mib_s={3:F1} median_mib_s={4:F1} "
                     + "largest_inner_write_b={5} inner_writes={6} gen0_process={7}",
                     Label(WriteBytes),
-                    BenchRuntime.Describe(typeof(RawSocketTransport)),
+                    BenchRuntime.Describe(),
                     Rounds,
                     MebibytesPerSecond(Ticks[0]),
                     MebibytesPerSecond(Ticks[Rounds / 2]),

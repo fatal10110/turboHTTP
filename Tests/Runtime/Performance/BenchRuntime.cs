@@ -13,18 +13,21 @@ namespace TurboHTTP.Tests.Performance
     internal static class BenchRuntime
     {
         /// <summary>
-        /// <c>runtime=&lt;backend&gt; framework="..." arch=&lt;process architecture&gt; package=&lt;optimized|debug|unknown&gt;</c>,
-        /// and on .NET <c>jit=&lt;full|tiered&gt;</c>.
+        /// <c>runtime=&lt;backend&gt; framework="..." arch=&lt;process architecture&gt;</c>, and on .NET
+        /// <c>jit=&lt;full|tiered&gt;</c>: for a row that measures no package code.
         /// </summary>
-        /// <param name="measured">A type of the package assembly the row measures.</param>
-        internal static string Describe(Type measured) => string.Format(
+        internal static string Describe() => string.Format(
             CultureInfo.InvariantCulture,
-            "runtime={0} framework=\"{1}\" arch={2} package={3}{4}",
+            "runtime={0} framework=\"{1}\" arch={2}{3}",
             Backend,
             RuntimeInformation.FrameworkDescription,
             RuntimeInformation.ProcessArchitecture,
-            CompiledAs(measured.Assembly),
             Jit);
+
+        /// <summary>The label of <see cref="Describe()"/> with <c>package=&lt;optimized|debug|unknown&gt;</c>.</summary>
+        /// <param name="measured">A type of the package assembly the row measures.</param>
+        internal static string Describe(Type measured) =>
+            Describe() + " package=" + CompiledAs(measured.Assembly);
 
         // The harness defines the Editor symbols too, so .NET is asked for first.
         private static string Backend =>
@@ -47,8 +50,8 @@ namespace TurboHTTP.Tests.Performance
 #endif
 
         /// <summary>
-        /// Whether the compiler optimized the assembly: a debug build also turns the JIT's optimizer off, and its
-        /// times say nothing about a release. Unknown where the attribute is missing (a stripped player).
+        /// Whether the compiler optimized the assembly. Test Runner players are always compiled without optimization
+        /// (#438); they say <c>unknown</c> where stripping removed the attribute.
         /// </summary>
         private static string CompiledAs(Assembly assembly)
         {

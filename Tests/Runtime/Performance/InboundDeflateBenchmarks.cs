@@ -24,6 +24,13 @@ namespace TurboHTTP.Tests.Performance
     /// first, slow code at a time no warm-up can rely on, which has shown the inflater several times too slow.
     /// Unity's Mono and IL2CPP have no tiers.
     /// </para>
+    /// <para>
+    /// The Editor compiles the package with optimizations, so its rows can be used as they are. A Test Runner player
+    /// does not (<c>package=debug</c>, or <c>unknown</c> where the attribute was stripped; #438). That slows
+    /// <see cref="MessageInflater"/> but not the native code behind <see cref="DeflateStream"/>, so a player's ratio is
+    /// worse than a release's: an acceptable one settles the question, a bad one must be repeated in an optimized
+    /// player before anyone acts on it.
+    /// </para>
     /// </remarks>
     [TestFixture]
     [Category("Benchmark")]

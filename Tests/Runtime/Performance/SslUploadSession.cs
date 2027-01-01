@@ -18,14 +18,16 @@ namespace TurboHTTP.Tests.Performance
     {
         private const int ServerReadBytes = 64 * 1024;
 
+        private static readonly TimeSpan ServerExitBound = TimeSpan.FromSeconds(10);
+
         private readonly TcpListener _listener;
         private readonly byte[] _body;
         private readonly byte[] _answer = new byte[1];
         private Socket _socket;
         private SslStream _tls;
 
-        // Written by the server task, read by the client after the connection broke.
-        private Exception _serverFailure;
+        // Never faults: its result is what ended the server, or null when the client closed the connection.
+        private Task<Exception> _server;
 
         private SslUploadSession(int bodyBytes)
         {
@@ -42,11 +44,10 @@ namespace TurboHTTP.Tests.Performance
         {
             var pinned = certificate.GetCertHashString();
             var session = new SslUploadSession(bodyBytes);
+            session._listener.Start();
+            session._server = session.ServeAsync(certificate);
             try
             {
-                session._listener.Start();
-                _ = session.ServeAsync(certificate);
-
                 session._socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp) { NoDelay = true };
                 await session._socket.ConnectAsync(IPAddress.Loopback, ((IPEndPoint)session._listener.LocalEndpoint).Port)
                     .ConfigureAwait(false);
@@ -59,19 +60,31 @@ namespace TurboHTTP.Tests.Performance
                     "localhost", null, SslProtocols.Tls12, checkCertificateRevocation: false).ConfigureAwait(false);
                 return session;
             }
-            catch
+            catch (Exception ex)
             {
-                session.Dispose();
-                throw;
+                var serverFailure = await session.CloseAndGetServerFailureAsync().ConfigureAwait(false);
+                if (serverFailure == null)
+                    throw;
+                throw BothFailed("handshake", ex, serverFailure);
             }
         }
 
         /// <summary>Uploads the body in writes of <paramref name="writeBytes"/> and waits until the server has all of it.</summary>
         internal async Task UploadAsync(int writeBytes)
         {
-            await WriteBodyAsync(writeBytes).ConfigureAwait(false);
-            if (await _tls.ReadAsync(_answer, 0, 1).ConfigureAwait(false) != 1)
-                throw new IOException("The upload server closed the connection.", Volatile.Read(ref _serverFailure));
+            try
+            {
+                await WriteBodyAsync(writeBytes).ConfigureAwait(false);
+                if (await _tls.ReadAsync(_answer, 0, 1).ConfigureAwait(false) != 1)
+                    throw new IOException("The upload server closed the connection.");
+            }
+            catch (Exception ex)
+            {
+                var serverFailure = await CloseAndGetServerFailureAsync().ConfigureAwait(false);
+                if (serverFailure == null)
+                    throw;
+                throw BothFailed("upload", ex, serverFailure);
+            }
         }
 
         /// <summary>Writes the body in writes of <paramref name="writeBytes"/>, as the HTTP/1.1 serializer does.</summary>
@@ -94,7 +107,20 @@ namespace TurboHTTP.Tests.Performance
             _listener.Stop();
         }
 
-        private async Task ServeAsync(X509Certificate2 certificate)
+        /// <summary>Closes the client side and waits, with a bound, for what ended the server; null when nothing failed there.</summary>
+        private async Task<Exception> CloseAndGetServerFailureAsync()
+        {
+            Dispose();
+            if (await Task.WhenAny(_server, Task.Delay(ServerExitBound)).ConfigureAwait(false) != _server)
+                return new TimeoutException("The upload server did not end after the client closed the connection.");
+            return await _server.ConfigureAwait(false);
+        }
+
+        // Either side may have failed first: one that fails closes its connection, which then fails the other.
+        private static AggregateException BothFailed(string step, Exception client, Exception server) =>
+            new AggregateException("The TLS " + step + " failed: the client's failure, then the server's.", client, server);
+
+        private async Task<Exception> ServeAsync(X509Certificate2 certificate)
         {
             try
             {
@@ -113,7 +139,7 @@ namespace TurboHTTP.Tests.Performance
                 {
                     var read = await tls.ReadAsync(buffer, 0, Math.Min(buffer.Length, _body.Length - received)).ConfigureAwait(false);
                     if (read == 0)
-                        return;
+                        return null;
 
                     received += read;
                     if (received < _body.Length)
@@ -126,8 +152,7 @@ namespace TurboHTTP.Tests.Performance
             }
             catch (Exception ex)
             {
-                // The client's read fails then and names this as the cause; after Dispose nobody asks.
-                Volatile.Write(ref _serverFailure, ex);
+                return ex;
             }
             finally
             {
