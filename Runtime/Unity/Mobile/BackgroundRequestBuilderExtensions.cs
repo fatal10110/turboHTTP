@@ -64,8 +64,8 @@ namespace TurboHTTP.Unity.Mobile
 
         private static bool HasTrueMetadata(UHttpRequest request, string key)
         {
-            return request.Metadata != null
-                && request.Metadata.TryGetValue(key, out var value)
+            return request.MetadataView != null
+                && request.MetadataView.TryGetValue(key, out var value)
                 && value is bool flag
                 && flag;
         }

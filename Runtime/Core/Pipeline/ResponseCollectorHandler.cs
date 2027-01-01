@@ -79,8 +79,8 @@ namespace TurboHTTP.Core
             if (!TryClaimCompletion(out var stagedResponse))
                 return;
 
-            // Resolve before disposing the staged response: its Dispose runs the body owner and the
-            // request-release callbacks (user code), and a throw there must not leave the task pending (#537).
+            // Resolve before disposing the staged response: its Dispose runs the body owner, which can
+            // be user code, and releases the request, and a throw there must not leave the task pending (#537).
             TrySetException(DispatchCompletion.ClassifyReportedError(error, _cancellationToken));
             stagedResponse?.Dispose();
         }
