@@ -53,6 +53,18 @@ namespace TurboHTTP.Tests.Transport.Tls
         }
 
         [Test]
+        public void ExpiredLeafConstants_MatchTheCommittedLeaf()
+        {
+            using var expired = new X509Certificate2(Public.ExpiredLeaf);
+            using var intermediate = new X509Certificate2(Public.Intermediate);
+
+            Assert.AreEqual(Public.ExpiredLeafNotBeforeUtc, expired.NotBefore.ToUniversalTime(), "ExpiredLeafNotBeforeUtc");
+            Assert.AreEqual(Public.ExpiredLeafNotAfterUtc, expired.NotAfter.ToUniversalTime(), "ExpiredLeafNotAfterUtc");
+            StringAssert.Contains("CN=" + Public.Host, expired.Subject);
+            Assert.AreEqual(intermediate.Subject, expired.Issuer, "the intermediate issued the expired leaf");
+        }
+
+        [Test]
         public void LeafNotAfter_IsMoreThan30DaysAway()
         {
             DateTime now = DateTime.UtcNow;
