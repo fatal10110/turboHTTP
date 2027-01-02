@@ -695,7 +695,7 @@ namespace TurboHTTP.Core
         /// message never contains the address (it can carry user:password) or a credential.</exception>
         internal static ProxySettings ResolveForDispatch(UHttpRequest request)
         {
-            var metadata = request?.Metadata;
+            var metadata = request?.MetadataView;
             if (metadata == null)
                 return null;
 

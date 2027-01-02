@@ -365,7 +365,7 @@ namespace TurboHTTP.Auth
 
         private static bool IsSkipRequested(UHttpRequest request)
         {
-            var metadata = request.Metadata;
+            var metadata = request.MetadataView;
             return metadata != null &&
                    metadata.TryGetValue(RequestMetadataKeys.SkipAuth, out var raw) &&
                    raw is bool skip &&

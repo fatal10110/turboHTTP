@@ -42,6 +42,11 @@ namespace TurboHTTP.Core
         private readonly object _maxRedirectsMetadata;
         private readonly object _allowCleartextMetadata;
 
+        // The policy metadata a new request of this client starts with, shared by all of them (#120). Published
+        // once with Interlocked.CompareExchange, by the first request, because it holds the proxy policy (#551);
+        // read with Volatile.Read. Never written after that: a request copies it before its first change.
+        private Dictionary<string, object> _defaultRequestMetadata;
+
         // Written only under _pluginLock; read lock-free (volatile) by the send paths.
         private volatile DispatchFunc _pipeline;
 
@@ -263,11 +268,10 @@ namespace TurboHTTP.Core
             var uri = ResolveUri(url);
             // Not pooled: a recycled instance would let a stale reference mutate or send another caller's
             // request (#62). Each lease gets its own object, which is never handed out again.
-            var request = new UHttpRequest(this, method, uri, _options.DefaultTimeout);
+            var request = new UHttpRequest(this, method, uri, _options.DefaultTimeout, GetDefaultRequestMetadata());
             try
             {
                 request.ApplyDefaultHeaders(_options.DefaultHeaders);
-                ApplyDefaultMetadata(request);
                 return request;
             }
             catch

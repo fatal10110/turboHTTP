@@ -192,8 +192,8 @@ namespace TurboHTTP.Transport.Internal
 
         private static bool ResolveAllowCleartext(UHttpRequest request)
         {
-            if (request?.Metadata != null &&
-                request.Metadata.TryGetValue(RequestMetadataKeys.AllowCleartext, out var value) &&
+            if (request?.MetadataView != null &&
+                request.MetadataView.TryGetValue(RequestMetadataKeys.AllowCleartext, out var value) &&
                 value is bool allow)
             {
                 return allow;

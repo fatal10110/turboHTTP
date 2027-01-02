@@ -76,7 +76,7 @@ namespace TurboHTTP.Unity.Mobile
             CancellationToken cancellationToken)
         {
             var snapshot = _detector.GetSnapshot();
-            var explicitTimeout = request.Metadata.TryGetValue(RequestMetadataKeys.ExplicitTimeout, out var explicitTimeoutFlag)
+            var explicitTimeout = request.MetadataView.TryGetValue(RequestMetadataKeys.ExplicitTimeout, out var explicitTimeoutFlag)
                 && explicitTimeoutFlag is bool value
                 && value;
 

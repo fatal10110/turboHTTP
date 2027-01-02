@@ -622,8 +622,8 @@ namespace TurboHTTP.Unity.Mobile
             if (request == null)
                 return null;
 
-            if (request.Metadata != null &&
-                request.Metadata.TryGetValue(RequestMetadataKeys.BackgroundReplayDedupeKey, out var value) &&
+            if (request.MetadataView != null &&
+                request.MetadataView.TryGetValue(RequestMetadataKeys.BackgroundReplayDedupeKey, out var value) &&
                 value is string configured &&
                 !string.IsNullOrWhiteSpace(configured))
             {

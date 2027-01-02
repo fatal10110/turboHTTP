@@ -86,7 +86,7 @@ namespace TurboHTTP.Middleware
             // representation's wire bytes: a byte offset into a decoded body names no wire byte.
             static bool IsDecompressionDisabled(UHttpRequest request)
             {
-                return request.Metadata.TryGetValue(RequestMetadataKeys.DisableTransparentDecompression, out var value) &&
+                return request.MetadataView.TryGetValue(RequestMetadataKeys.DisableTransparentDecompression, out var value) &&
                        value is bool disabled &&
                        disabled;
             }

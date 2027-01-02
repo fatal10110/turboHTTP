@@ -21,7 +21,13 @@ namespace TurboHTTP.Core
     {
         private readonly UHttpClient _leaseOwner;
         private readonly HttpHeaders _headers;
-        private readonly Dictionary<string, object> _metadata;
+
+        // The metadata (#120): _metadata once this request has a dictionary of its own, and until then
+        // _sharedMetadata, the defaults every request of the client shares. Nobody writes the shared one, and it
+        // never leaves the library (MetadataView). One of the two is always set. _metadata is published once with
+        // Interlocked.CompareExchange (OwnMetadata), because the Metadata getter may run on several threads.
+        private Dictionary<string, object> _metadata;
+        private readonly Dictionary<string, object> _sharedMetadata;
 
         // Lease state of a client-created request (_leaseOwner != null). All flags are ints accessed only
         // through Interlocked/Volatile (no lock). A lease is one-shot: _isLeased is 1 from construction until
@@ -107,7 +113,25 @@ namespace TurboHTTP.Core
         /// <summary>
         /// User-provided key-value metadata attached to this request.
         /// </summary>
-        public IReadOnlyDictionary<string, object> Metadata => _metadata;
+        public IReadOnlyDictionary<string, object> Metadata => OwnMetadata();
+
+        /// <summary>
+        /// The same entries as <see cref="Metadata"/> without giving the request a dictionary of its own (#120). Only
+        /// to read at once: it can be the client's shared defaults, so never hand it to user code, write to it or keep
+        /// it across a change of the metadata.
+        /// </summary>
+        internal IReadOnlyDictionary<string, object> MetadataView => Volatile.Read(ref _metadata) ?? _sharedMetadata;
+
+        /// <summary>The dictionary only this request uses, copied from the shared defaults on first need.</summary>
+        internal Dictionary<string, object> OwnMetadata()
+        {
+            var own = Volatile.Read(ref _metadata);
+            if (own != null)
+                return own;
+
+            var copy = new Dictionary<string, object>(_sharedMetadata);
+            return Interlocked.CompareExchange(ref _metadata, copy, null) ?? copy;
+        }
 
         /// <summary>
         /// Optional buffered-body preview for callers that can read the body without copying it from a stream.
@@ -135,14 +159,20 @@ namespace TurboHTTP.Core
             return ReferenceEquals(_leaseOwner, client);
         }
 
-        internal UHttpRequest(UHttpClient leaseOwner, HttpMethod method, Uri uri, TimeSpan timeout)
+        // sharedMetadata: the client's defaults (UHttpClient.GetDefaultRequestMetadata), never written here.
+        internal UHttpRequest(
+            UHttpClient leaseOwner,
+            HttpMethod method,
+            Uri uri,
+            TimeSpan timeout,
+            Dictionary<string, object> sharedMetadata)
         {
             _leaseOwner = leaseOwner ?? throw new ArgumentNullException(nameof(leaseOwner));
             Uri = uri ?? throw new ArgumentNullException(nameof(uri));
             Method = method;
             Timeout = timeout;
             _headers = HttpHeaders.CreateRequestFields();
-            _metadata = new Dictionary<string, object>();
+            _sharedMetadata = sharedMetadata ?? throw new ArgumentNullException(nameof(sharedMetadata));
             _content = new EmptyRequestBody();
             _ownsContent = true;
             _isLeased = 1;
@@ -201,6 +231,7 @@ namespace TurboHTTP.Core
                 metadata != null
                     ? new Dictionary<string, object>(metadata)
                     : new Dictionary<string, object>(),
+                sharedMetadata: null,
                 timeoutExplicit: false,
                 timeoutRevision: 0,
                 withheldTrailerNames)
@@ -208,7 +239,8 @@ namespace TurboHTTP.Core
         }
 
         // Takes ownership of the headers (a request-field collection) and the metadata dictionary without
-        // copying them (#569): the caller passes fresh copies and keeps no reference to either.
+        // copying them (#569): the caller passes fresh copies and keeps no reference to either. Without an
+        // ownedMetadata the request starts with the client defaults in sharedMetadata.
         private UHttpRequest(
             HttpMethod method,
             Uri uri,
@@ -217,6 +249,7 @@ namespace TurboHTTP.Core
             bool ownsContent,
             TimeSpan timeout,
             Dictionary<string, object> ownedMetadata,
+            Dictionary<string, object> sharedMetadata,
             bool timeoutExplicit,
             int timeoutRevision,
             IReadOnlyList<string> withheldTrailerNames)
@@ -228,6 +261,7 @@ namespace TurboHTTP.Core
             _ownsContent = ownsContent;
             Timeout = timeout;
             _metadata = ownedMetadata;
+            _sharedMetadata = ownedMetadata == null ? sharedMetadata : null;
             _timeoutExplicit = timeoutExplicit;
             _timeoutRevision = timeoutRevision;
             _withheldTrailerNames = withheldTrailerNames;
@@ -242,6 +276,7 @@ namespace TurboHTTP.Core
         public UHttpRequest Clone()
         {
             ThrowIfDisposed();
+            var ownMetadata = Volatile.Read(ref _metadata);
             return new UHttpRequest(
                 Method,
                 Uri,
@@ -249,7 +284,8 @@ namespace TurboHTTP.Core
                 Content.CloneDetached(),
                 ownsContent: true,
                 Timeout,
-                new Dictionary<string, object>(_metadata),
+                ownMetadata != null ? new Dictionary<string, object>(ownMetadata) : null,
+                _sharedMetadata,
                 _timeoutExplicit,
                 _timeoutRevision,
                 _withheldTrailerNames);
@@ -508,7 +544,7 @@ namespace TurboHTTP.Core
             Timeout = ValidateTimeout(timeout, nameof(timeout));
             _timeoutRevision++;
             _timeoutExplicit = true;
-            _metadata[RequestMetadataKeys.ExplicitTimeout] = true;
+            OwnMetadata()[RequestMetadataKeys.ExplicitTimeout] = true;
             return this;
         }
 
@@ -521,7 +557,7 @@ namespace TurboHTTP.Core
             if (key == null)
                 throw new ArgumentNullException(nameof(key));
 
-            _metadata[key] = value;
+            OwnMetadata()[key] = value;
             return this;
         }
 
@@ -536,14 +572,15 @@ namespace TurboHTTP.Core
         public UHttpRequest WithMetadata(IReadOnlyDictionary<string, object> metadata)
         {
             ThrowIfDisposed();
-            if (ReferenceEquals(metadata, _metadata))
+            var own = OwnMetadata();
+            if (ReferenceEquals(metadata, own))
                 return this;
 
-            _metadata.Clear();
+            own.Clear();
             if (metadata != null)
             {
                 foreach (var pair in metadata)
-                    _metadata[pair.Key] = pair.Value;
+                    own[pair.Key] = pair.Value;
             }
 
             // #564: the clear above would otherwise send the request with no cleartext, proxy or
@@ -691,7 +728,7 @@ namespace TurboHTTP.Core
                 Content,
                 ownsContent: false,
                 _timeoutExplicit ? Timeout : defaultTimeout,
-                _metadata,
+                MetadataView,
                 _withheldTrailerNames)
             {
                 _timeoutExplicit = _timeoutExplicit
@@ -867,6 +904,7 @@ namespace TurboHTTP.Core
 
         private UHttpRequest CreateDerivedCore(TimeSpan timeout, int timeoutRevision)
         {
+            var ownMetadata = Volatile.Read(ref _metadata);
             return new UHttpRequest(
                 Method,
                 Uri,
@@ -874,7 +912,8 @@ namespace TurboHTTP.Core
                 Content,
                 ownsContent: false,
                 timeout,
-                new Dictionary<string, object>(_metadata),
+                ownMetadata != null ? new Dictionary<string, object>(ownMetadata) : null,
+                _sharedMetadata,
                 _timeoutExplicit,
                 timeoutRevision,
                 _withheldTrailerNames);
@@ -925,6 +964,7 @@ namespace TurboHTTP.Core
                 ownsContent: !shareContent,
                 Timeout,
                 ownedMetadata,
+                sharedMetadata: null,
                 timeoutExplicit: false,
                 _timeoutRevision,
                 withheldTrailerNames);
