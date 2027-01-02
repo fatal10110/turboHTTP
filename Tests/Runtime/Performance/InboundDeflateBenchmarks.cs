@@ -21,8 +21,8 @@ namespace TurboHTTP.Tests.Performance
     /// into the product's pooled output, as <c>PerMessageDeflateExtension</c> does.
     /// <para>
     /// Every message of a round is a different one. A processor learns the branches of one message that is decoded over
-    /// and over, which no connection sends, and the native decoder gains more from that: with 10 KB messages the ratio
-    /// was up to 1.5 times as high.
+    /// and over, which no connection sends, and the native decoder gains more from that: with one 10 KB message repeated,
+    /// the ratio was up to 1.5 times as high as with different ones.
     /// </para>
     /// <para>
     /// On .NET, compare only rows with <c>jit=full</c> (<c>DOTNET_TieredCompilation=0</c>): a tiered JIT replaces its

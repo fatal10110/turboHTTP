@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.IO.Compression;
+using System.Text;
 using NUnit.Framework;
 using TurboHTTP.WebSocket;
 
@@ -53,42 +54,76 @@ namespace TurboHTTP.Tests.WebSocket
         [Test]
         public void SingleDistanceCode_DecodesAndItsUnusedHalfFails()
         {
-            var literals = new byte[LiteralCodes];
-            literals['a'] = 2;
-            literals['b'] = 2;
-            literals[EndOfBlock] = 2;
-            literals[EndOfBlock + 1] = 2;
+            byte[] message = SingleDistanceCode(before: null, match: true).End();
+            CollectionAssert.AreEqual(Encoding.ASCII.GetBytes("ababa"), Inflate(message));
 
-            var valid = new DynamicBlock(literals, new byte[] { 0, 1 });
-            valid.Literal('a');
-            valid.Literal('b');
-            valid.Match(EndOfBlock + 1, distanceCode: 1);
-            byte[] message = valid.End();
-            CollectionAssert.AreEqual(new[] { (byte)'a', (byte)'b', (byte)'a', (byte)'b', (byte)'a' }, Inflate(message));
+            AssertFails(() => SingleDistanceCode(before: null, match: false));
+            AssertFails(() => NoDistanceCode(before: null));
+        }
 
-            var unusedHalf = new DynamicBlock(literals, new byte[] { 0, 1 });
-            unusedHalf.Literal('a');
-            unusedHalf.Literal('b');
-            unusedHalf.LengthOnly(EndOfBlock + 1);
-            unusedHalf.Bits(1, 1);
-            AssertFails(unusedHalf);
+        /// <summary>The tables are built in place: a block must not see the codes of the one before it.</summary>
+        [Test]
+        public void BlockAfterTheLargestTables_UsesOnlyItsOwnCodes()
+        {
+            byte[] message = SingleDistanceCode(LargestTables(), match: true).End();
+            CollectionAssert.AreEqual(DecodedByRuntime(message), Inflate(message));
 
-            var noDistanceCode = new DynamicBlock(literals, new byte[] { 0 });
-            noDistanceCode.Literal('a');
-            noDistanceCode.LengthOnly(EndOfBlock + 1);
-            noDistanceCode.Bits(0, 1);
-            AssertFails(noDistanceCode);
+            AssertFails(() => SingleDistanceCode(LargestTables(), match: false));
+            AssertFails(() => NoDistanceCode(LargestTables()));
+        }
+
+        private static DynamicBlock LargestTables()
+        {
+            var block = new DynamicBlock(
+                Lengths(LargestLiteralTable, LiteralCodes, firstSymbol: 0),
+                Lengths(LargestDistanceTable, DistanceCodes, firstSymbol: 0));
+            block.Literal('x');
+            return block;
+        }
+
+        /// <summary>"ab" and a match with the only distance code, or with the bit that is no code.</summary>
+        private static DynamicBlock SingleDistanceCode(DynamicBlock before, bool match)
+        {
+            var block = new DynamicBlock(FourCodes(), new byte[] { 0, 1 }, before);
+            block.Literal('a');
+            block.Literal('b');
+            block.LengthOnly(EndOfBlock + 1);
+            block.Bits(match ? 0 : 1, 1);
+            return block;
+        }
+
+        /// <summary>"a" and a match in a block that says it has only literals.</summary>
+        private static DynamicBlock NoDistanceCode(DynamicBlock before)
+        {
+            var block = new DynamicBlock(FourCodes(), new byte[] { 0 }, before);
+            block.Literal('a');
+            block.LengthOnly(EndOfBlock + 1);
+            block.Bits(0, 1);
+            return block;
+        }
+
+        private static byte[] FourCodes()
+        {
+            var lengths = new byte[LiteralCodes];
+            lengths['a'] = 2;
+            lengths['b'] = 2;
+            lengths[EndOfBlock] = 2;
+            lengths[EndOfBlock + 1] = 2;
+            return lengths;
         }
 
         /// <summary>
-        /// Fails near the end of the message too, where symbols are decoded one by one, not only in front of more data.
+        /// Fails near the end of the message, where symbols are decoded one by one, and in front of more data, where the
+        /// fast loop runs: it needs up to 8 more bytes, and a literal here has 2 bits.
         /// </summary>
-        private static void AssertFails(DynamicBlock block)
+        private static void AssertFails(Func<DynamicBlock> create)
         {
-            Assert.Throws<InvalidDataException>(() => Inflate(block.End()));
-            for (int i = 0; i < 16; i++)
+            DynamicBlock block = create();
+            Assert.Throws<InvalidDataException>(() => Inflate(block.End()), "near the end");
+
+            for (int i = 0; i < 64; i++)
                 block.Literal('a');
-            Assert.Throws<InvalidDataException>(() => Inflate(block.End()));
+            Assert.Throws<InvalidDataException>(() => Inflate(block.End()), "in front of more data");
         }
 
         /// <summary>A code length per symbol, shortest first from <paramref name="firstSymbol"/> on.</summary>
@@ -129,7 +164,7 @@ namespace TurboHTTP.Tests.WebSocket
             return output.ToArray();
         }
 
-        /// <summary>Writes one final dynamic block with the given code lengths.</summary>
+        /// <summary>Writes a final dynamic block with the given code lengths, behind another block if one is given.</summary>
         private sealed class DynamicBlock
         {
             private readonly List<byte> _bytes = new List<byte>();
@@ -139,8 +174,15 @@ namespace TurboHTTP.Tests.WebSocket
             private readonly int[] _distanceCodes;
             private int _bitCount;
 
-            public DynamicBlock(byte[] literalLengths, byte[] distanceLengths)
+            public DynamicBlock(byte[] literalLengths, byte[] distanceLengths, DynamicBlock before = null)
             {
+                if (before != null)
+                {
+                    _bytes.AddRange(before.End());
+                    _bytes[0] &= 0xFE; // no longer the final block
+                    _bitCount = before._bitCount + before._literalLengths[EndOfBlock];
+                }
+
                 _literalLengths = literalLengths;
                 _distanceLengths = distanceLengths;
                 _literalCodes = Codes(literalLengths);
