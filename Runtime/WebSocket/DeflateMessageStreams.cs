@@ -107,8 +107,20 @@ namespace TurboHTTP.WebSocket
                 return;
             }
 
-            for (int end = to + count; to < end; to++)
-                array[to] = array[to - distance];
+            // One byte after the other, because the source may overlap; four a turn, because most matches are short.
+            int from = to - distance;
+            for (; count >= 4; count -= 4)
+            {
+                array[to] = array[from];
+                array[to + 1] = array[from + 1];
+                array[to + 2] = array[from + 2];
+                array[to + 3] = array[from + 3];
+                to += 4;
+                from += 4;
+            }
+
+            for (; count > 0; count--)
+                array[to++] = array[from++];
         }
 
         /// <summary>Adds the <paramref name="count"/> bytes the caller put at the start of <see cref="FreeSpace"/>.</summary>

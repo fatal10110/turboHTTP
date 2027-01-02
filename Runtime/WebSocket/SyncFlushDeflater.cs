@@ -399,7 +399,7 @@ namespace TurboHTTP.WebSocket
             return value < 256 ? DistanceIndex[value] : DistanceIndex[256 + (value >> 7)];
         }
 
-        internal static int Reverse(int code, int bitCount)
+        private static int Reverse(int code, int bitCount)
         {
             int reversed = 0;
             for (int i = 0; i < bitCount; i++)

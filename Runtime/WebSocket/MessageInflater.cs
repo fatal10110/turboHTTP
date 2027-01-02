@@ -26,6 +26,11 @@ namespace TurboHTTP.WebSocket
         private const int MaxDistanceCodes = 30;
         private const int MaxCodes = 288;
 
+        // The entries the tables of any dynamic block need with their root bits, found by exhaustive search with zlib's
+        // examples/enough.c: "enough 286 9 15" and "enough 30 8 15".
+        private const int MaxLiteralEntries = 852;
+        private const int MaxDistanceEntries = 400;
+
         // The order in which a dynamic block sends the lengths of its code length codes (RFC 1951 section 3.2.7).
         private static readonly byte[] CodeLengthOrder =
         {
@@ -43,8 +48,8 @@ namespace TurboHTTP.WebSocket
 
         // Null when no message may refer to an earlier one.
         private readonly DeflateHistory _history;
-        private readonly HuffmanTable _literals = new HuffmanTable(MaxCodes);
-        private readonly HuffmanTable _distances = new HuffmanTable(MaxDistanceCodes);
+        private readonly HuffmanTable _literals = new HuffmanTable(MaxLiteralEntries);
+        private readonly HuffmanTable _distances = new HuffmanTable(MaxDistanceEntries);
         private readonly byte[] _codeLengths = new byte[MaxLiteralCodes + MaxDistanceCodes];
 
         /// <summary>Creates an inflater for one connection's inbound messages.</summary>
@@ -174,8 +179,8 @@ namespace TurboHTTP.WebSocket
             int end = start + free.Count;
             int written = start;
 
-            int[] literalTable = literals.Fast;
-            int[] distanceTable = distances.Fast;
+            int[] literalTable = literals.Entries;
+            int[] distanceTable = distances.Entries;
             ReadOnlySpan<byte> payload = input.Payload;
             int position = input.Position;
             ulong bits = input.Bits;
@@ -195,31 +200,38 @@ namespace TurboHTTP.WebSocket
                     bitCount += loaded << 3;
                 }
 
-                int entry = literalTable[(int)bits & HuffmanTable.FastMask];
-                if (entry == 0 && (entry = literals.LongCode((int)bits)) == 0)
-                    break;
+                int entry = literalTable[(int)bits & HuffmanTable.LiteralRootMask];
+                int kind = entry & HuffmanTable.KindMask;
+                if (kind == HuffmanTable.LiteralKind)
+                {
+                    // The loaded bits usually hold more literals.
+                    do
+                    {
+                        array[written++] = (byte)(entry >> HuffmanTable.ValueShift);
+                        int literalBits = entry & HuffmanTable.CodeLengthMask;
+                        bits >>= literalBits;
+                        bitCount -= literalBits;
+                        entry = literalTable[(int)bits & HuffmanTable.LiteralRootMask];
+                    }
+                    while ((entry & HuffmanTable.KindMask) == HuffmanTable.LiteralKind
+                        && bitCount >= HuffmanTable.LiteralRootBits
+                        && written < end);
+
+                    continue;
+                }
+
+                if (kind == HuffmanTable.SubtableKind)
+                {
+                    entry = literalTable[HuffmanTable.SubtableIndex(entry, (int)bits, HuffmanTable.LiteralRootBits)];
+                    kind = entry & HuffmanTable.KindMask;
+                }
 
                 int used = entry & HuffmanTable.CodeLengthMask;
-                int kind = entry & HuffmanTable.KindMask;
                 if (kind == HuffmanTable.LiteralKind)
                 {
                     array[written++] = (byte)(entry >> HuffmanTable.ValueShift);
                     bits >>= used;
                     bitCount -= used;
-
-                    // The loaded bits usually hold more literals.
-                    while (bitCount >= HuffmanTable.FastBits && written < end)
-                    {
-                        entry = literalTable[(int)bits & HuffmanTable.FastMask];
-                        if (entry == 0 || (entry & HuffmanTable.KindMask) != HuffmanTable.LiteralKind)
-                            break;
-
-                        array[written++] = (byte)(entry >> HuffmanTable.ValueShift);
-                        used = entry & HuffmanTable.CodeLengthMask;
-                        bits >>= used;
-                        bitCount -= used;
-                    }
-
                     continue;
                 }
 
@@ -240,9 +252,9 @@ namespace TurboHTTP.WebSocket
                 rest >>= extraBits;
                 used += extraBits;
 
-                entry = distanceTable[(int)rest & HuffmanTable.FastMask];
-                if (entry == 0)
-                    entry = distances.LongCode((int)rest);
+                entry = distanceTable[(int)rest & HuffmanTable.DistanceRootMask];
+                if ((entry & HuffmanTable.KindMask) == HuffmanTable.SubtableKind)
+                    entry = distanceTable[HuffmanTable.SubtableIndex(entry, (int)rest, HuffmanTable.DistanceRootBits)];
                 if ((entry & HuffmanTable.KindMask) != HuffmanTable.BaseKind)
                     break;
 
@@ -303,7 +315,10 @@ namespace TurboHTTP.WebSocket
             // The literal table holds the code length code until the lengths are read.
             HuffmanTable codeLengthCode = _literals;
             codeLengthCode.Build(
-                new ReadOnlySpan<byte>(lengths, 0, CodeLengthOrder.Length), PlainEntries, allowSingleCode: false);
+                new ReadOnlySpan<byte>(lengths, 0, CodeLengthOrder.Length),
+                PlainEntries,
+                HuffmanTable.CodeLengthRootBits,
+                allowSingleCode: false);
 
             int total = literalCount + distanceCount;
             int index = 0;
@@ -339,9 +354,16 @@ namespace TurboHTTP.WebSocket
             if (lengths[EndOfBlock] == 0)
                 throw new InvalidDataException("DEFLATE block without an end-of-block code.");
 
-            _literals.Build(new ReadOnlySpan<byte>(lengths, 0, literalCount), LiteralEntries, allowSingleCode: true);
+            _literals.Build(
+                new ReadOnlySpan<byte>(lengths, 0, literalCount),
+                LiteralEntries,
+                HuffmanTable.LiteralRootBits,
+                allowSingleCode: true);
             _distances.Build(
-                new ReadOnlySpan<byte>(lengths, literalCount, distanceCount), DistanceEntries, allowSingleCode: true);
+                new ReadOnlySpan<byte>(lengths, literalCount, distanceCount),
+                DistanceEntries,
+                HuffmanTable.DistanceRootBits,
+                allowSingleCode: true);
         }
 
         private static void ThrowIfTooLarge(PooledMessageStream output, int count)
@@ -395,8 +417,8 @@ namespace TurboHTTP.WebSocket
             lengths.Slice(256, 24).Fill(7);
             lengths.Slice(280, 8).Fill(8);
 
-            var table = new HuffmanTable(MaxCodes);
-            table.Build(lengths, LiteralEntries, allowSingleCode: false);
+            var table = new HuffmanTable(1 << HuffmanTable.LiteralRootBits);
+            table.Build(lengths, LiteralEntries, HuffmanTable.LiteralRootBits, allowSingleCode: false);
             return table;
         }
 
@@ -406,40 +428,50 @@ namespace TurboHTTP.WebSocket
             Span<byte> lengths = stackalloc byte[32];
             lengths.Fill(5);
 
-            var table = new HuffmanTable(lengths.Length);
-            table.Build(lengths, DistanceEntries, allowSingleCode: false);
+            var table = new HuffmanTable(1 << HuffmanTable.DistanceRootBits);
+            table.Build(lengths, DistanceEntries, HuffmanTable.DistanceRootBits, allowSingleCode: false);
             return table;
         }
 
-        /// <summary>A canonical Huffman code (RFC 1951 section 3.2.2); rebuilt in place for each dynamic block.</summary>
+        /// <summary>
+        /// A canonical Huffman code (RFC 1951 section 3.2.2); rebuilt in place for each dynamic block. The next root bits
+        /// of the input index the first entries; a longer code continues in a subtable behind them, as in zlib, so every
+        /// code takes at most two lookups.
+        /// </summary>
         private sealed class HuffmanTable
         {
             // An entry: the code's length, the number of extra bits behind the code, the kind of symbol, and its value
-            // (the literal, or the base the extra bits are added to).
+            // (the literal, or the base the extra bits are added to). For a subtable: the number of bits that index it,
+            // and where it starts.
             public const int CodeLengthMask = 0xF;
-            public const int KindMask = 0x300;
+            public const int KindMask = 0x700;
             public const int LiteralKind = 0;
             public const int BaseKind = 0x100;
             public const int EndOfBlockKind = 0x200;
             public const int InvalidKind = 0x300;
+            public const int SubtableKind = 0x400;
             public const int ValueShift = 16;
-            public const int FastBits = 9;
-            public const int FastMask = (1 << FastBits) - 1;
+
+            public const int LiteralRootBits = 9;
+            public const int LiteralRootMask = (1 << LiteralRootBits) - 1;
+            public const int DistanceRootBits = 8;
+            public const int DistanceRootMask = (1 << DistanceRootBits) - 1;
+            public const int CodeLengthRootBits = 7;
 
             private const int MaxBits = 15;
             private const int ExtraBitsShift = 4;
 
-            /// <summary>The entries of the codes of at most FastBits bits, by the next input bits; 0 for the others.</summary>
-            public readonly int[] Fast = new int[1 << FastBits];
+            // No code has these bits. An invalid symbol's entry has a code length as well.
+            private const int NoCode = InvalidKind;
 
-            private readonly ushort[] _count = new ushort[MaxBits + 1];
-            // Every symbol with a code, by code length and then by value.
-            private readonly ushort[] _symbols;
-            private int[] _entries;
+            /// <summary>The root entries, by the next root bits, and the subtables behind them.</summary>
+            public readonly int[] Entries;
 
-            public HuffmanTable(int maxSymbols)
+            private int _rootBits;
+
+            public HuffmanTable(int maxEntries)
             {
-                _symbols = new ushort[maxSymbols];
+                Entries = new int[maxEntries];
             }
 
             /// <summary>A symbol's entry without its code length, which <see cref="Build"/> adds.</summary>
@@ -448,97 +480,152 @@ namespace TurboHTTP.WebSocket
 
             public static int ExtraBits(int entry) => (entry >> ExtraBitsShift) & 0xF;
 
+            /// <summary>Where the code at the start of <paramref name="bits"/> is in the subtable of a root entry.</summary>
+            public static int SubtableIndex(int rootEntry, int bits, int rootBits) =>
+                (rootEntry >> ValueShift) + ((bits >> rootBits) & ((1 << (rootEntry & CodeLengthMask)) - 1));
+
             /// <summary>
             /// Accepts what zlib accepts: a complete code, or with <paramref name="allowSingleCode"/> also a single
-            /// one-bit code or none at all. <paramref name="entries"/> says what each symbol means.
+            /// one-bit code or none at all. <paramref name="symbolEntries"/> says what each symbol means.
             /// </summary>
-            public void Build(ReadOnlySpan<byte> lengths, int[] entries, bool allowSingleCode)
+            public void Build(ReadOnlySpan<byte> lengths, int[] symbolEntries, int rootBits, bool allowSingleCode)
             {
-                int[] fast = Fast;
-                _entries = entries;
-                Array.Clear(fast, 0, fast.Length);
-                Array.Clear(_count, 0, _count.Length);
-                foreach (byte length in lengths)
-                    _count[length]++;
+                int[] table = Entries;
+                _rootBits = rootBits;
 
-                int symbolCount = lengths.Length - _count[0];
-                _count[0] = 0;
+                Span<int> count = stackalloc int[MaxBits + 1];
+                count.Clear();
+                foreach (byte codeLength in lengths)
+                    count[codeLength]++;
 
-                Span<int> nextCode = stackalloc int[MaxBits + 1];
+                int symbolCount = lengths.Length - count[0];
                 Span<int> nextIndex = stackalloc int[MaxBits + 1];
                 int free = 1;
-                int code = 0;
                 int index = 0;
-                for (int length = 1; length <= MaxBits; length++)
+                int longest = 0;
+                for (int i = 1; i <= MaxBits; i++)
                 {
-                    free = (free << 1) - _count[length];
+                    free = (free << 1) - count[i];
                     if (free < 0)
                         throw new InvalidDataException("Over-subscribed DEFLATE code.");
 
-                    code <<= 1;
-                    nextCode[length] = code;
-                    nextIndex[length] = index;
-                    code += _count[length];
-                    index += _count[length];
+                    nextIndex[i] = index;
+                    index += count[i];
+                    if (count[i] != 0)
+                        longest = i;
                 }
 
-                if (free > 0 && !(allowSingleCode && symbolCount == _count[1]))
+                if (free > 0 && !(allowSingleCode && symbolCount == count[1]))
                     throw new InvalidDataException("Incomplete DEFLATE code.");
 
+                // Every symbol with a code, by code length and then by value: the order of the codes.
+                Span<ushort> symbols = stackalloc ushort[MaxCodes];
                 for (int symbol = 0; symbol < lengths.Length; symbol++)
                 {
-                    int length = lengths[symbol];
-                    if (length == 0)
-                        continue;
-
-                    _symbols[nextIndex[length]++] = (ushort)symbol;
-                    int symbolCode = nextCode[length]++;
-                    if (length > FastBits)
-                        continue;
-
-                    // Huffman codes arrive most significant bit first (RFC 1951 section 3.1.1).
-                    int entry = entries[symbol] | length;
-                    for (int i = SyncFlushDeflater.Reverse(symbolCode, length); i < fast.Length; i += 1 << length)
-                        fast[i] = entry;
+                    int codeLength = lengths[symbol];
+                    if (codeLength != 0)
+                        symbols[nextIndex[codeLength]++] = (ushort)symbol;
                 }
+
+                int rootSize = 1 << rootBits;
+                if (free > 0)
+                {
+                    new Span<int>(table, 0, rootSize).Fill(NoCode);
+                    if (symbolCount == 1)
+                    {
+                        int only = symbolEntries[symbols[0]] | 1;
+                        for (int i = 0; i < rootSize; i += 2)
+                            table[i] = only;
+                    }
+
+                    return;
+                }
+
+                // The code is complete, so it fills every entry. Codes of one length fill that many bits' worth of the
+                // table; each further bit doubles it.
+                int code = 0;
+                index = 0;
+                int rootLength = Math.Min(rootBits, longest);
+                for (int length = 1; length <= rootBits; length++)
+                {
+                    int size = 1 << length;
+                    if (length > 1)
+                        Array.Copy(table, 0, table, size >> 1, size >> 1);
+                    if (length > rootLength)
+                        continue;
+
+                    for (int left = count[length]; left > 0; left--)
+                    {
+                        table[code] = symbolEntries[symbols[index++]] | length;
+                        code = NextCode(code, length);
+                    }
+                }
+
+                int rootPrefix = -1;
+                int start = 0;
+                int end = rootSize;
+                for (int length = rootBits + 1; length <= longest; length++)
+                {
+                    for (int left = count[length]; left > 0; left--)
+                    {
+                        if ((code & (rootSize - 1)) != rootPrefix)
+                        {
+                            rootPrefix = code & (rootSize - 1);
+                            start = end;
+                            int subtableBits = SubtableBits(count, length, left, rootBits);
+                            end = start + (1 << subtableBits);
+                            table[rootPrefix] = Entry(SubtableKind, start, extraBits: 0) | subtableBits;
+                        }
+
+                        int entry = symbolEntries[symbols[index++]] | length;
+                        for (int i = start + (code >> rootBits); i < end; i += 1 << (length - rootBits))
+                            table[i] = entry;
+                        code = NextCode(code, length);
+                    }
+                }
+            }
+
+            /// <summary>
+            /// The code after <paramref name="code"/>. Both are bit-reversed, because Huffman codes arrive most
+            /// significant bit first (RFC 1951 section 3.1.1); a longer code goes on from the same value.
+            /// </summary>
+            private static int NextCode(int code, int length)
+            {
+                int bit = 1 << (length - 1);
+                while ((code & bit) != 0)
+                    bit >>= 1;
+                return (code & (bit - 1)) | bit;
+            }
+
+            /// <summary>
+            /// The bits that index a subtable whose first code is one of the <paramref name="left"/> last codes of
+            /// <paramref name="length"/> bits: as many as the codes that fill it need. Ends because the code is complete.
+            /// </summary>
+            private static int SubtableBits(ReadOnlySpan<int> count, int length, int left, int rootBits)
+            {
+                int bits = length - rootBits;
+                int open = (1 << bits) - left;
+                while (open > 0)
+                {
+                    bits++;
+                    open = (open << 1) - count[rootBits + bits];
+                }
+
+                return bits;
             }
 
             /// <summary>Reads one code and returns its symbol's entry.</summary>
             public int Decode(ref BitReader input)
             {
                 int bits = input.Peek(MaxBits);
-                int entry = Fast[bits & FastMask];
-                if (entry == 0 && (entry = LongCode(bits)) == 0)
+                int entry = Entries[bits & ((1 << _rootBits) - 1)];
+                if ((entry & KindMask) == SubtableKind)
+                    entry = Entries[SubtableIndex(entry, bits, _rootBits)];
+                if (entry == NoCode)
                     throw new InvalidDataException("Invalid DEFLATE code.");
 
                 input.Skip(entry & CodeLengthMask);
                 return entry;
-            }
-
-            /// <summary>
-            /// The entry of the code at the start of <paramref name="bits"/>, for one <see cref="Fast"/> does not have;
-            /// 0 if there is none.
-            /// </summary>
-            public int LongCode(int bits)
-            {
-                ushort[] counts = _count;
-                int code = 0;
-                int first = 0;
-                int index = 0;
-                for (int length = 1; length < counts.Length; length++)
-                {
-                    code |= bits & 1;
-                    bits >>= 1;
-                    int count = counts[length];
-                    if (code - first < count)
-                        return _entries[_symbols[index + code - first]] | length;
-
-                    index += count;
-                    first = (first + count) << 1;
-                    code <<= 1;
-                }
-
-                return 0;
             }
         }
 
