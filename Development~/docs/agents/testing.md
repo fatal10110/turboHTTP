@@ -562,8 +562,8 @@ Afterwards:
 ### Open measurements (host editor, Win64 player, Android device)
 
 The scripts are in `Tools~/unity/`; the Win64 rows need a Windows editor. Copying from the raw file, replace `\|` with `|`.
-"Expect" states what should happen, not a result: record a run as under "Afterwards" and on its issue. It has
-not been checked that a Win64 test player passes test output on to the results XML: missing lines answer nothing.
+"Expect" states what should happen, not a result: record a run as under "Afterwards" and on its issue. Missing
+lines answer nothing.
 
 | Issue | Run on | Command | Read |
 | --- | --- | --- | --- |
@@ -579,7 +579,7 @@ not been checked that a Win64 test player passes test output on to the results X
 | #954, #961 | Win64 IL2CPP | `run-tests.sh --platform StandaloneWindows64 --backend IL2CPP --filter 'DownloadPeakMemoryTests\|WavDecodeMainThreadTimeTests'` | Same lines (no `download_file_peak_unwritten_*` on Windows) |
 | #1011 | host EditMode | `run-tests.sh --platform EditMode --filter 'HttpMonitorRepaintAllocationTests\|HttpMonitorWindowDetailsTextTests'` | `TURBOHTTP_METRIC name=unity_monitor_*`; the whole-repaint lines need a graphics device |
 | #863, #872, #1008, #1046, #1060, #1136 | Win64 IL2CPP build | `build-player.sh --target win64-il2cpp --minimal --no-bootstrap` (defines `TURBOHTTP_NO_BOOTSTRAP`) | `linker-types:` lines, kept in `<build dir>/linker-report.txt` (all types: `linker-types.txt`). The `control` lines must read `present`. Read #1008 and the #863 `TurboHTTP.Unity` row here. Report only |
-| #863, #872, #1046, #1060, #1136 | Android IL2CPP build | `build-player.sh --target android-il2cpp --minimal --no-bootstrap`, then without `--no-bootstrap` | Same report; #1046 only with `--no-bootstrap` |
+| #863, #872, #1046, #1060, #1136 | Android IL2CPP build | `build-player.sh --target android-il2cpp --minimal --no-bootstrap`, then without `--no-bootstrap` | Same report; read #863 (Testing, WebSocket.Transport) and #1046 only with `--no-bootstrap` |
 | #1309 | Win64 player | `run-tests.sh --platform StandaloneWindows64 --backend IL2CPP` with `procdump.exe` on the Windows PATH or `TURBOHTTP_PROCDUMP=<WSL path>` | `run-tests: player:` lines: where a hung player stopped, dump, kept `Player.log` and markers, process ended. On the first run check that `<cache>/player-<run id>.markers.log` names tests. Never publish a dump: it is process memory |
 
 ## Reviews of test changes
