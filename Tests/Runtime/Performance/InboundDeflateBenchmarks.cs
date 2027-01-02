@@ -20,6 +20,11 @@ namespace TurboHTTP.Tests.Performance
     /// compressed bytes may differ between runtimes; the ratio compares both decoders on the same ones. Both write
     /// into the product's pooled output, as <c>PerMessageDeflateExtension</c> does.
     /// <para>
+    /// Every message of a round is a different one. A processor learns the branches of one message that is decoded over
+    /// and over, which no connection sends, and the native decoder gains more from that: with 10 KB messages the ratio
+    /// was up to 1.5 times as high.
+    /// </para>
+    /// <para>
     /// On .NET, compare only rows with <c>jit=full</c> (<c>DOTNET_TieredCompilation=0</c>): a tiered JIT replaces its
     /// first, slow code at a time no warm-up can rely on, which has shown the inflater several times too slow.
     /// Unity's Mono and IL2CPP have no tiers.
@@ -47,7 +52,7 @@ namespace TurboHTTP.Tests.Performance
         [TestCase(100, 10)]
         public void Json_DecodeTimePerMessage(int kilobytes, int messagesPerRound)
         {
-            Measure("json", kilobytes, messagesPerRound, JsonLike(kilobytes * 1024));
+            Measure("json", kilobytes, messagesPerRound, message => JsonLike(kilobytes * 1024, message));
         }
 
         /// <summary>Many rare byte values, whose Huffman codes are long: the slowest data on Mono 6.8 (PR #2026).</summary>
@@ -56,19 +61,28 @@ namespace TurboHTTP.Tests.Performance
         [TestCase(100, 10)]
         public void LongCodes_DecodeTimePerMessage(int kilobytes, int messagesPerRound)
         {
-            Measure("long-codes", kilobytes, messagesPerRound, Skewed(kilobytes * 1024, seed: kilobytes));
+            Measure("long-codes", kilobytes, messagesPerRound, message => Skewed(kilobytes * 1024, seed: message));
         }
 
-        private static void Measure(string data, int kilobytes, int messagesPerRound, byte[] plain)
+        private static void Measure(string data, int kilobytes, int messagesPerRound, Func<int, byte[]> plainOf)
         {
-            var message = DeflatedByRuntime(plain);
-            var product = new ProductDecoder(message);
-            using var reference = new DeflateStreamDecoder(message);
+            var plain = new byte[messagesPerRound][];
+            var messages = new byte[messagesPerRound][];
+            var wireBytes = 0L;
+            for (var i = 0; i < messagesPerRound; i++)
+            {
+                plain[i] = plainOf(i);
+                messages[i] = DeflatedByRuntime(plain[i]);
+                wireBytes += messages[i].Length;
+            }
 
-            AssertDecodes(product, plain);
-            AssertDecodes(reference, plain);
-            WarmUp(product);
-            WarmUp(reference);
+            var product = new ProductDecoder();
+            using var reference = new DeflateStreamDecoder();
+
+            AssertDecodes(product, messages, plain);
+            AssertDecodes(reference, messages, plain);
+            WarmUp(product, messages);
+            WarmUp(reference, messages);
 
             var productTicks = new long[Rounds];
             var referenceTicks = new long[Rounds];
@@ -77,13 +91,13 @@ namespace TurboHTTP.Tests.Performance
                 // Alternating order, so drift on the host weighs on both alike.
                 if (round % 2 == 0)
                 {
-                    productTicks[round] = TimeRound(product, messagesPerRound, plain.Length);
-                    referenceTicks[round] = TimeRound(reference, messagesPerRound, plain.Length);
+                    productTicks[round] = TimeRound(product, messages, kilobytes * 1024);
+                    referenceTicks[round] = TimeRound(reference, messages, kilobytes * 1024);
                 }
                 else
                 {
-                    referenceTicks[round] = TimeRound(reference, messagesPerRound, plain.Length);
-                    productTicks[round] = TimeRound(product, messagesPerRound, plain.Length);
+                    referenceTicks[round] = TimeRound(reference, messages, kilobytes * 1024);
+                    productTicks[round] = TimeRound(product, messages, kilobytes * 1024);
                 }
             }
 
@@ -96,7 +110,7 @@ namespace TurboHTTP.Tests.Performance
                 data,
                 kilobytes,
                 BenchRuntime.Describe(typeof(MessageInflater)),
-                message.Length,
+                wireBytes / messagesPerRound,
                 Rounds * messagesPerRound,
                 MicrosecondsPerMessage(productTicks[0], messagesPerRound),
                 MicrosecondsPerMessage(referenceTicks[0], messagesPerRound),
@@ -105,29 +119,32 @@ namespace TurboHTTP.Tests.Performance
                 MicrosecondsPerMessage(referenceTicks[Rounds / 2], messagesPerRound)));
         }
 
-        private static long TimeRound(Decoder decoder, int messages, int expectedLength)
+        private static long TimeRound(Decoder decoder, byte[][] messages, int expectedLength)
         {
             var decoded = 0L;
             var start = Stopwatch.GetTimestamp();
-            for (var i = 0; i < messages; i++)
-                decoded += decoder.Decode();
+            foreach (var message in messages)
+                decoded += decoder.Decode(message);
             var elapsed = Stopwatch.GetTimestamp() - start;
 
-            Assert.AreEqual((long)messages * expectedLength, decoded, "decoded bytes");
+            Assert.AreEqual((long)messages.Length * expectedLength, decoded, "decoded bytes");
             return Math.Max(1, elapsed);
         }
 
-        private static void WarmUp(Decoder decoder)
+        private static void WarmUp(Decoder decoder, byte[][] messages)
         {
             var start = Stopwatch.GetTimestamp();
-            while (Stopwatch.GetTimestamp() - start < WarmUpTicks)
-                decoder.Decode();
+            for (var i = 0; Stopwatch.GetTimestamp() - start < WarmUpTicks; i++)
+                decoder.Decode(messages[i % messages.Length]);
         }
 
-        private static void AssertDecodes(Decoder decoder, byte[] plain)
+        private static void AssertDecodes(Decoder decoder, byte[][] messages, byte[][] plain)
         {
-            using var owner = decoder.DecodeToOwner();
-            Assert.IsTrue(plain.AsSpan().SequenceEqual(owner.Memory.Span), decoder.GetType().Name + " output");
+            for (var i = 0; i < messages.Length; i++)
+            {
+                using var owner = decoder.DecodeToOwner(messages[i]);
+                Assert.IsTrue(plain[i].AsSpan().SequenceEqual(owner.Memory.Span), decoder.GetType().Name + " output");
+            }
         }
 
         private static double MicrosecondsPerMessage(long ticks, int messages) =>
@@ -142,10 +159,10 @@ namespace TurboHTTP.Tests.Performance
             return output.ToArray();
         }
 
-        private static byte[] JsonLike(int length)
+        private static byte[] JsonLike(int length, int message)
         {
             var text = new StringBuilder(length + 64);
-            for (var i = 0; text.Length < length; i++)
+            for (var i = message * 1000; text.Length < length; i++)
                 text.Append("{\"id\":").Append(i).Append(",\"price\":").Append((i * 7919) % 10007).Append("},");
             return Encoding.ASCII.GetBytes(text.ToString(0, length));
         }
@@ -164,19 +181,19 @@ namespace TurboHTTP.Tests.Performance
             protected readonly PooledMessageStream Output = new PooledMessageStream();
 
             /// <summary>Decodes the message and returns its length.</summary>
-            internal int Decode()
+            internal int Decode(byte[] message)
             {
-                using var owner = DecodeToOwner();
+                using var owner = DecodeToOwner(message);
                 return owner.Memory.Length;
             }
 
             /// <summary>Decodes the message into a pooled array the caller disposes.</summary>
-            internal System.Buffers.IMemoryOwner<byte> DecodeToOwner()
+            internal System.Buffers.IMemoryOwner<byte> DecodeToOwner(byte[] message)
             {
                 try
                 {
-                    Output.Begin(Math.Max(WireBytes, MinInitialCapacity), MaxMessageBytes);
-                    Fill();
+                    Output.Begin(Math.Max(message.Length, MinInitialCapacity), MaxMessageBytes);
+                    Fill(message);
                     return Output.DetachAsOwner();
                 }
                 finally
@@ -185,43 +202,28 @@ namespace TurboHTTP.Tests.Performance
                 }
             }
 
-            protected abstract int WireBytes { get; }
-
-            protected abstract void Fill();
+            protected abstract void Fill(byte[] message);
         }
 
         /// <summary>The decoder of a connection that negotiated server_no_context_takeover, kept between messages.</summary>
         private sealed class ProductDecoder : Decoder
         {
-            private readonly byte[] _message;
             private readonly MessageInflater _inflater = new MessageInflater(keepWindow: false);
 
-            internal ProductDecoder(byte[] message)
-            {
-                _message = message;
-            }
-
-            protected override int WireBytes => _message.Length;
-
-            protected override void Fill() => _inflater.Inflate(_message, Output);
+            protected override void Fill(byte[] message) => _inflater.Inflate(message, Output);
         }
 
         /// <summary>The decoding loop the product had before #2021: a new DeflateStream per message.</summary>
         private sealed class DeflateStreamDecoder : Decoder, IDisposable
         {
-            private readonly MemoryStream _input;
+            private readonly MemoryStream _input = new MemoryStream();
             private readonly byte[] _nextByte = new byte[1];
 
-            internal DeflateStreamDecoder(byte[] message)
+            protected override void Fill(byte[] message)
             {
                 // Without the octet behind the final block, which is not part of the DEFLATE data.
-                _input = new MemoryStream(message, 0, message.Length - 1, writable: false);
-            }
-
-            protected override int WireBytes => (int)_input.Length + 1;
-
-            protected override void Fill()
-            {
+                _input.SetLength(0);
+                _input.Write(message, 0, message.Length - 1);
                 _input.Position = 0;
                 using var inflate = new DeflateStream(_input, CompressionMode.Decompress, leaveOpen: true);
                 while (true)
