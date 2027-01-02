@@ -326,6 +326,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `TurboHTTP.Parallel`: `BatchAsync`, `RaceAsync` and `AllOrNoneAsync` on `UHttpClient` send several requests at
   once (#119). In code declared inside a `TurboHTTP` namespace, `Parallel` now means this namespace: write
   `System.Threading.Tasks.Parallel` there.
+- From the next release on, GitHub Releases attach the Asset Store copy of the package
+  (`TurboHTTP-vX.Y.Z-asset-store.zip`).
 
 ### Fixed
 - Unread HTTP/2 responses that had been received in full or reset by the server no longer block the other

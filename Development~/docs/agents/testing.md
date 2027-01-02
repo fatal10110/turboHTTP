@@ -225,6 +225,7 @@ export UNITY_PATH=<Unity 2022.3.62f3 editor binary>
 A release candidate adds the certification matrix (item 8): the Win64 standalone test players
 (`run-tests.sh --platform StandaloneWindows64 --backend Mono|IL2CPP`), the device and emulator runs, and
 `platform_matrix.py --fresh ... --gate` over all of their result files.
+Runs that answer open issues, on the host and on a device, are in the table "Open measurements" below.
 
 1. **Full suites and the skip gate.** Only this run may omit `--filter`. `summarize_results.py` exits 4
    when a skipped test has no `#issue` or `[env]` reason, or when an unfiltered run skips more tests
@@ -557,6 +558,29 @@ Afterwards:
   log: append a dated section per run, or add a new dated file when your lane may not edit it):
   commit, totals per platform (passed/failed/skipped/inconclusive) and the issues filed. A milestone
   closes only after a green run on its final commit.
+
+### Open measurements (host editor, Win64 player, Android device)
+
+The scripts are in `Tools~/unity/`; the Win64 rows need a Windows editor. Copying from the raw file, replace `\|` with `|`.
+"Expect" states what should happen, not a result: record a run as under "Afterwards" and on its issue. It has
+not been checked that a Win64 test player passes test output on to the results XML: missing lines answer nothing.
+
+| Issue | Run on | Command | Read |
+| --- | --- | --- | --- |
+| #1370 | Android device | `run-device-tests.sh --filter 'AndroidTrustManagerVerifierTests'`, then `grep -ao '\[#1370\] case=.*' <results.xml>` | Expect 15 passed, 0 skipped (a skip: built without `TURBOHTTP_BOUNCYCASTLE`) |
+| #1370 | host PlayMode | `run-tests.sh --platform PlayMode --filter 'AndroidTrustManagerVerifierTests\|PublicChainTestCertificatesTests'` | Expect 5 passed, 1 `[env]` skip |
+| #1294 | Win64 IL2CPP | `run-tests.sh --platform StandaloneWindows64 --backend IL2CPP --filter 'SelectorCapacityTests'` | `TURBOHTTP_SELECT_LIMIT ... result=` lines; `held=0` and `held=40` are the controls. It asserts only on .NET, so a green test is no evidence |
+| #1324 | Win64 IL2CPP; control Mono | `run-tests.sh --platform StandaloneWindows64 --backend IL2CPP --filter 'CatchLoop\|Client_Dispose_ContinuesAfterInterceptorDisposeErrors\|SyncRead_DeliversDataAndEndOfStream\|Multipart_InvalidUtf8Header\|ThrowingOnMessage_EndsAndDisposesTheHandle'`, then `--backend Mono` | Valid only with `cpp=Release` on the log's `TURBOHTTP_STANDALONE_BUILD` line. If `CatchLoopShapeTests.CurrentLoop` passes while `CatchLoopClientDisposeTests.Dispose` fails, the other shape results are no evidence |
+| #1474 | host PlayMode | `'Tools~/h2-interop/run.sh' --serve-renegotiation 18474`; in another shell `export TURBOHTTP_H2_RENEGOTIATION_URL=https://127.0.0.1:18474` (WSL: add the name to `WSLENV`), then `run-tests.sh --platform PlayMode --integration --filter 'SslStreamRenegotiation'` | Expect a pass with `renegotiation-row: outcome=Refused tls=Tls12 alpn=h2`; an `[env] h2 not negotiated` skip answers nothing. A device run also needs the server's `--bind 0.0.0.0` and the host's address in the URL, and no device script passes the variable to a player yet |
+| #2027, #1989 | host PlayMode | `run-tests.sh --platform PlayMode --filter 'InboundDeflateBenchmarks\|SslUploadWriteSizeBenchmarks\|SslUploadAllocationBenchmarks\|SslUploadSessionTests'` | `[Bench][#2027] ws-inflate`, `[Bench][#1989] ssl-upload` and `ssl-upload-alloc` lines |
+| #1989 | Win64 IL2CPP | `run-tests.sh --platform StandaloneWindows64 --backend IL2CPP --filter 'SslUploadWriteSizeBenchmarks\|SslUploadAllocationBenchmarks\|SslUploadSessionTests'` | `[Bench][#1989]` lines |
+| #2027 | Android ARM64 | `run-device-tests.sh --arch arm64 --filter 'InboundDeflateBenchmarks\|WebSocketDeflateMessageEndTests'` | `[Bench][#2027]` lines. The test player is not optimized (`package=debug` or `unknown`, #438): repeat a bad ratio in an optimized player |
+| #954, #961 | host PlayMode | `run-tests.sh --platform PlayMode --filter 'DownloadPeakMemoryTests\|WavDecodeMainThreadTimeTests\|ManagedDecodeHandlerThreadTests\|UnityDownload'` | `TURBOHTTP_METRIC name=download_file_*`, `name=unity_wav_decode_*` |
+| #954, #961 | Win64 IL2CPP | `run-tests.sh --platform StandaloneWindows64 --backend IL2CPP --filter 'DownloadPeakMemoryTests\|WavDecodeMainThreadTimeTests'` | Same lines (no `download_file_peak_unwritten_*` on Windows) |
+| #1011 | host EditMode | `run-tests.sh --platform EditMode --filter 'HttpMonitorRepaintAllocationTests\|HttpMonitorWindowDetailsTextTests'` | `TURBOHTTP_METRIC name=unity_monitor_*`; the whole-repaint lines need a graphics device |
+| #863, #872, #1008, #1046, #1060, #1136 | Win64 IL2CPP build | `build-player.sh --target win64-il2cpp --minimal --no-bootstrap` (defines `TURBOHTTP_NO_BOOTSTRAP`) | `linker-types:` lines, kept in `<build dir>/linker-report.txt` (all types: `linker-types.txt`). The `control` lines must read `present`. Read #1008 and the #863 `TurboHTTP.Unity` row here. Report only |
+| #863, #872, #1046, #1060, #1136 | Android IL2CPP build | `build-player.sh --target android-il2cpp --minimal --no-bootstrap`, then without `--no-bootstrap` | Same report; #1046 only with `--no-bootstrap` |
+| #1309 | Win64 player | `run-tests.sh --platform StandaloneWindows64 --backend IL2CPP` with `procdump.exe` on the Windows PATH or `TURBOHTTP_PROCDUMP=<WSL path>` | `run-tests: player:` lines: where a hung player stopped, dump, kept `Player.log` and markers, process ended. On the first run check that `<cache>/player-<run id>.markers.log` names tests. Never publish a dump: it is process memory |
 
 ## Reviews of test changes
 
